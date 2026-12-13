@@ -343,12 +343,12 @@ export function createBroker(o: BrokerOptions): Server {
   const brokerSigner = loadBrokerSigner();
   const sameDevice = (d: LeaseDevice, caller: TailnetCaller) => (d.nodeId ? d.nodeId === caller.id : d.node === caller.node);
 
-  /** A hush public key from a request body, X25519 only for now. */
+  /** A hush public key from a request body (X25519 or post-quantum X-Wing). */
   const keyFrom = (body: Record<string, unknown>) => {
     if (typeof body.pub !== "string") return null;
     try {
       const k = parseMemberKey(body.pub);
-      return k.type === "x25519" && k.pub ? k : null;
+      return (k.type === "x25519" || k.type === "pq") && k.pub ? k : null;
     } catch {
       return null;
     }

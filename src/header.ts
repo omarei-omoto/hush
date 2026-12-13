@@ -21,10 +21,11 @@
  * Deliberately not covered: the values themselves. Any member holding a key
  * can write a value; the header decides *who* holds keys, not what they write.
  */
-import { canonicalJson, dekCommit, decodeSpk, verifySignature, type Signer } from "./crypto.ts";
+import { canonicalJson, dekCommit, decodeSpk, SCHEME_V4, verifySignature, type Signer } from "./crypto.ts";
 import { safeText, type VaultFile } from "./vault-files.ts";
 
-const DOMAIN = "hush/v3/header\n";
+const DOMAIN_V3 = "hush/v3/header\n";
+const DOMAIN_V4 = "hush/v4/header\n";
 
 /** The commitment to a set's own key. Bound to the set's name as well as its generation. */
 export const setKeyCommit = (key: Buffer, vaultId: string, env: string, generation: number): string =>
@@ -51,6 +52,27 @@ export function headerOf(data: VaultFile): unknown {
   for (const [env, k] of Object.entries(data.setKeys ?? {})) {
     setKeys[env] = { generation: k.generation, commit: k.commit, members: Object.keys(k.wraps).sort() };
   }
+  if (data.scheme === SCHEME_V4) {
+    // hush/v4 signs set folder restrictions (`onlyIn` and `project`) so a
+    // repository commit cannot quietly widen where a set may be injected.
+    const restrictions: Record<string, { onlyIn?: string[]; project?: string }> = {};
+    for (const [env, m] of Object.entries(data.meta ?? {})) {
+      const onlyIn = Array.isArray(m.onlyIn) && m.onlyIn.length ? [...m.onlyIn].sort() : undefined;
+      const project = typeof m.project === "string" && m.project ? m.project : undefined;
+      if (onlyIn || project) {
+        restrictions[env] = { ...(onlyIn ? { onlyIn } : {}), ...(project ? { project } : {}) };
+      }
+    }
+    return {
+      v: 4,
+      id: data.id,
+      name: data.name,
+      recipients,
+      dek: { generation: data.dek.generation, commit: data.dek.commit, members: Object.keys(data.dek.wraps).sort() },
+      setKeys,
+      restrictions,
+    };
+  }
   return {
     v: 3,
     id: data.id,
@@ -61,7 +83,8 @@ export function headerOf(data: VaultFile): unknown {
   };
 }
 
-export const headerBytes = (data: VaultFile): Buffer => Buffer.from(DOMAIN + canonicalJson(headerOf(data)), "utf8");
+export const headerBytes = (data: VaultFile): Buffer =>
+  Buffer.from((data.scheme === SCHEME_V4 ? DOMAIN_V4 : DOMAIN_V3) + canonicalJson(headerOf(data)), "utf8");
 
 /**
  * Sign the header as it stands. The caller has already checked the signer is

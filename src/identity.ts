@@ -18,7 +18,8 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import {
   generateIdentity, encodeSecret, decodeSecret, encodePub, encodeSePub, signerForIdentity, signerFromSeed,
-  type Identity, type Opener, type Signer,
+  PQ_SK_PREFIX, generatePqIdentity, encodePqSecret, decodePqSecret, encodePqPub, signerForPqIdentity,
+  type Identity, type Opener, type PqIdentity, type Signer,
 } from "./crypto.ts";
 import { ageIdentityPath, recipientsForIdentity, ageAvailable } from "./age.ts";
 import { powershellPath, restrictToOwner, scrubbedSystemEnv } from "./platform.ts";
@@ -32,6 +33,7 @@ import { writeFileAtomic } from "./vault-files.ts";
  */
 export const hushHome = (): string => process.env.HUSH_HOME || join(homedir(), ".hush");
 const identityFile = (): string => join(hushHome(), "identity");
+const pqIdentityFile = (): string => join(hushHome(), "pq-identity");
 const KEYCHAIN_SERVICE = "hush-identity";
 
 /**
@@ -162,8 +164,43 @@ function keychainSet(account: string, secret: string): boolean {
   }
 }
 
-function readFileIdentity(path: string): Identity {
-  return decodeSecret(readFileSync(path, "utf8"));
+function readFileIdentity(path: string): { id?: Identity; pq?: PqIdentity } {
+  const raw = readFileSync(path, "utf8").trim();
+  if (raw.startsWith(PQ_SK_PREFIX)) return { pq: decodePqSecret(raw) };
+  return { id: decodeSecret(raw) };
+}
+
+/** Load this machine's post-quantum X-Wing identity if present (keychain "pq" or ~/.hush/pq-identity). */
+export function loadPqIdentity(): { pq: PqIdentity; source: string } | null {
+  const fromKc = keychainGet("pq");
+  if (fromKc?.startsWith(PQ_SK_PREFIX)) {
+    try {
+      return { pq: decodePqSecret(fromKc), source: storeLabel() };
+    } catch { /* fall through */ }
+  }
+  const file = pqIdentityFile();
+  if (existsSync(file)) {
+    try {
+      const raw = readFileSync(file, "utf8").trim();
+      if (raw.startsWith(PQ_SK_PREFIX)) return { pq: decodePqSecret(raw), source: file };
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+/** Create (or replace with `force`) this machine's post-quantum X-Wing (`ML-KEM-768 + X25519`) identity. */
+export function createPqIdentity(force = false): { pq: PqIdentity; source: string } {
+  if (!force && loadPqIdentity()) {
+    throw new Error("A post-quantum identity already exists. Pass --force to replace it.");
+  }
+  const pq = generatePqIdentity();
+  const encoded = encodePqSecret(pq);
+  if (keychainSet("pq", encoded)) return { pq, source: storeLabel() };
+  mkdirSync(hushHome(), { recursive: true, mode: 0o700 });
+  const file = pqIdentityFile();
+  writeFileAtomic(file, encoded + "\n", 0o600);
+  restrictToOwner(file);
+  return { pq, source: file };
 }
 
 export interface ResolvedIdentity extends Opener {
@@ -185,18 +222,24 @@ function loadAgeOpener(): { recipients: string[]; identityPath: string } | undef
 }
 
 export function loadIdentity(account = "default"): ResolvedIdentity | null {
-  const x25519 = ((): { id: Identity; source: string } | null => {
+  const software = ((): { id?: Identity; pq?: PqIdentity; source: string } | null => {
     if (process.env.HUSH_IDENTITY) {
-      return { id: decodeSecret(process.env.HUSH_IDENTITY), source: "$HUSH_IDENTITY" };
+      const raw = process.env.HUSH_IDENTITY.trim();
+      if (raw.startsWith(PQ_SK_PREFIX)) return { pq: decodePqSecret(raw), source: "$HUSH_IDENTITY (PQ X-Wing)" };
+      return { id: decodeSecret(raw), source: "$HUSH_IDENTITY" };
     }
     if (process.env.HUSH_IDENTITY_FILE) {
       const p = process.env.HUSH_IDENTITY_FILE;
       if (!existsSync(p)) throw new Error(`HUSH_IDENTITY_FILE not found: ${p}`);
-      return { id: readFileIdentity(p), source: `$HUSH_IDENTITY_FILE (${p})` };
+      const parsed = readFileIdentity(p);
+      return { ...parsed, source: `$HUSH_IDENTITY_FILE (${p})` };
     }
     const fromKeychain = keychainGet(account);
-    if (fromKeychain) return { id: decodeSecret(fromKeychain), source: storeLabel() };
-    if (existsSync(identityFile())) return { id: readFileIdentity(identityFile()), source: identityFile() };
+    if (fromKeychain) {
+      if (fromKeychain.startsWith(PQ_SK_PREFIX)) return { pq: decodePqSecret(fromKeychain), source: storeLabel() };
+      return { id: decodeSecret(fromKeychain), source: storeLabel() };
+    }
+    if (existsSync(identityFile())) return { ...readFileIdentity(identityFile()), source: identityFile() };
     return null;
   })();
 
@@ -216,10 +259,20 @@ export function loadIdentity(account = "default"): ResolvedIdentity | null {
   // A Secure Enclave identity, if this Mac has made one: only its public half
   // and the path of the sealed blob. Reading them wakes nothing.
   const se = platform() === "darwin" ? loadEnclaveIdentity() ?? undefined : undefined;
+  // Side-by-side post-quantum X-Wing identity when not overridden by HUSH_IDENTITY.
+  const sidePq = !process.env.HUSH_IDENTITY && !process.env.HUSH_IDENTITY_FILE ? loadPqIdentity() : null;
+  const pq = software?.pq ?? sidePq?.pq;
 
-  if (x25519) {
+  if (software?.id) {
     return Object.defineProperty(
-      { ...x25519.id, ...(se ? { se } : {}), source: x25519.source } as ResolvedIdentity,
+      { ...software.id, ...(pq ? { pq } : {}), ...(se ? { se } : {}), source: software.source } as ResolvedIdentity,
+      "age",
+      ageProp,
+    );
+  }
+  if (pq) {
+    return Object.defineProperty(
+      { pq, ...(se ? { se } : {}), source: software?.source ?? sidePq!.source } as ResolvedIdentity,
       "age",
       ageProp,
     );
@@ -364,7 +417,7 @@ export function migrateIdentityToKeychain(account = "default"): { ok: boolean; m
 
 /** How to show this identity to a human. An age identity shows its recipient. */
 export const publicKeyOf = (id: Opener): string =>
-  id.pub ? encodePub(id.pub) : id.se ? encodeSePub(id.se.pub) : (id.age?.recipients[0] ?? "(no identity)");
+  id.pub ? encodePub(id.pub) : id.pq ? encodePqPub(id.pq.pub) : id.se ? encodeSePub(id.se.pub) : (id.age?.recipients[0] ?? "(no identity)");
 
 // ------------------------------------------------------------------ signing
 
@@ -386,6 +439,7 @@ const signingFile = (): string => join(hushHome(), "signing-key");
  */
 export function signerFor(id: Opener, create = false): Signer | null {
   if (id.pub && id.priv) return signerForIdentity({ pub: id.pub, priv: id.priv });
+  if (id.pq) return signerForPqIdentity(id.pq);
   const stored = keychainGet("signing") ?? (existsSync(signingFile()) ? readFileSync(signingFile(), "utf8").trim() : null);
   if (stored?.startsWith(SSK_PREFIX)) {
     const seed = Buffer.from(stored.slice(SSK_PREFIX.length), "base64url");

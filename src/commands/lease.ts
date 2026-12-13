@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { type Args, bool, list, str } from "../cli/args.ts";
 import { bold, die, dim, green, info } from "../cli/output.ts";
 import { hushHome, requireIdentity } from "../identity.ts";
-import { decodeSpk, encodePub, fingerprint } from "../crypto.ts";
+import { decodeSpk, encodePqPub, encodePub, fingerprint, pqFingerprint, type Opener } from "../crypto.ts";
 import { openLease, type SealedLease } from "../lease.ts";
 import { runWithSecrets } from "../run.ts";
 import { checkCommand, checkScopes, runScope } from "../policy.ts";
@@ -77,12 +77,15 @@ function pinBrokerSpk(base: string, spk: string): void {
   restrictToOwner(file);
 }
 
-/** This machine's software key. A lease is sealed to it, so it has to be one hush can open here. */
-function leaseKey() {
+/** This machine's lease key (post-quantum X-Wing if present, else software X25519). */
+function leaseKey(): { id: Opener; pub: string; fp: string } {
   const id = requireIdentity();
+  if (id.pq) {
+    return { id: { pq: id.pq }, pub: encodePqPub(id.pq.pub), fp: pqFingerprint(id.pq.pub) };
+  }
   if (!id.pub || !id.priv) {
     die(
-      "Leases need this machine's software hush key, and this one is hardware-only.",
+      "Leases need this machine's software or post-quantum hush key, and this one is hardware-only.",
       "Hardware keys (Secure Enclave, YubiKey) cannot take leases yet; hush_request through the broker still works.",
     );
   }

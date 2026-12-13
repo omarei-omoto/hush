@@ -24,9 +24,14 @@ import {
   encodeSePub,
   isSeRecipient,
   seFingerprint,
+  decodePqPub,
+  encodePqPub,
+  isPqRecipient,
+  pqFingerprint,
   type Sealed,
   type Wrap,
   type SeWrap,
+  type PqWrap,
 } from "./crypto.ts";
 import { isAgeRecipient, ageFingerprint } from "./age.ts";
 import { hushHome } from "./identity.ts";
@@ -37,8 +42,8 @@ export interface Recipient {
   pk: string;
   role: "admin" | "member";
   addedAt: string;
-  /** Absent means "x25519", so older vaults load unchanged. "se": a Secure Enclave key. */
-  type?: "x25519" | "age" | "se";
+  /** Absent means "x25519", so older vaults load unchanged. "se": Secure Enclave; "pq": post-quantum X-Wing. */
+  type?: "x25519" | "age" | "se" | "pq";
   /**
    * hush/v3: this member's signing key (`hush_spk_…`). An admin needs one to
    * change who can read the vault; the header they sign is checked against it.
@@ -65,11 +70,12 @@ export interface SetKey {
   commit?: string;
 }
 
-/** A data key wrapped either natively or by age (possibly via a hardware plugin). */
-export type DekWrap = Wrap | { age: string } | SeWrap;
+/** A data key wrapped natively (X25519, Secure Enclave P-256, PQ X-Wing) or by age. */
+export type DekWrap = Wrap | { age: string } | SeWrap | PqWrap;
 
 export const isAgeWrap = (w: DekWrap): w is { age: string } => "age" in w;
 export const isSeWrap = (w: DekWrap): w is SeWrap => "se" in w && (w as SeWrap).se === true;
+export const isPqWrap = (w: DekWrap): w is PqWrap => "pq" in w && (w as PqWrap).pq === "xwing";
 
 export interface SecretEntry extends Sealed {
   /**
@@ -647,8 +653,9 @@ export function resolveVaultPath(start = process.cwd()): { vaultPath: string; hu
 export function candidatesOf(
   id: Opener,
   includeAge = true,
-): { fp: string; kind: "x25519" | "age" | "se"; recipient?: string }[] {
-  const out: { fp: string; kind: "x25519" | "age" | "se"; recipient?: string }[] = [];
+): { fp: string; kind: "x25519" | "age" | "se" | "pq"; recipient?: string }[] {
+  const out: { fp: string; kind: "x25519" | "age" | "se" | "pq"; recipient?: string }[] = [];
+  if (id.pq) out.push({ fp: pqFingerprint(id.pq.pub), kind: "pq" });
   if (id.pub) out.push({ fp: fingerprint(id.pub), kind: "x25519" });
   if (id.se) out.push({ fp: seFingerprint(id.se.pub), kind: "se" });
   if (includeAge) {
@@ -661,6 +668,7 @@ export function candidatesOf(
 
 /** How to name this opener in an error message. */
 export function describeOpener(id: Opener): string {
+  if (id.pq) return encodePqPub(id.pq.pub);
   if (id.pub) return encodePub(id.pub);
   if (id.se) return encodeSePub(id.se.pub);
   const first = id.age?.recipients[0];
@@ -903,6 +911,10 @@ export function assertVaultShape(data: VaultFile, path: string): void {
       const wo = w as Record<string, unknown>;
       if ("age" in wo) {
         if (typeof wo.age !== "string" || !wo.age.length) bad(`${label} age wrap for "${fp.slice(0, 12)}" is malformed`);
+      } else if ("pq" in wo) {
+        if (wo.pq !== "xwing" || typeof wo.kem !== "string" || typeof wo.iv !== "string" || typeof wo.ct !== "string" || typeof wo.tag !== "string") {
+          bad(`${label} post-quantum wrap for "${fp.slice(0, 12)}" is malformed`);
+        }
       } else {
         if (typeof wo.epk !== "string" || typeof wo.iv !== "string" || typeof wo.ct !== "string" || typeof wo.tag !== "string") {
           bad(`${label} wrap for "${fp.slice(0, 12)}" is missing required fields`);
@@ -938,7 +950,13 @@ export function assertVaultShape(data: VaultFile, path: string): void {
     // falls over later inside `hush team rm` — in the middle of a revocation,
     // which is the worst moment to discover the file was malformed all along.
     const pk = r.pk as string;
-    if (isSeRecipient(pk)) {
+    if (isPqRecipient(pk)) {
+      try {
+        decodePqPub(pk);
+      } catch {
+        bad(`member "${(r.name as string).slice(0, 24)}" has a post-quantum key that is not valid`);
+      }
+    } else if (isSeRecipient(pk)) {
       try {
         decodeSePub(pk);
       } catch {

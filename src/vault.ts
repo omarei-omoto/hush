@@ -19,7 +19,11 @@
 import { existsSync, readFileSync } from "node:fs";
 
 import { randomUUID } from "node:crypto";
-import { SCHEME_V2, newDek, wrapDek, wrapDekP256, encodePub, encodeSePub, seFingerprint, encodeSpk, decodeSpk, fingerprint, ValidationError, type Opener } from "./crypto.ts";
+import {
+  SCHEME_V2, SCHEME_V4, newDek, wrapDek, wrapDekP256, wrapDekPq, encodePub, encodeSePub, encodePqPub,
+  seFingerprint, pqFingerprint, encodeSpk, decodeSpk, fingerprint, ValidationError,
+  type Opener, type PqIdentity,
+} from "./crypto.ts";
 import { isAgeRecipient, ageFingerprint, wrapDekWithAge } from "./age.ts";
 import { signerFor } from "./identity.ts";
 import { setKeyCommit, vaultKeyCommit } from "./header.ts";
@@ -52,7 +56,7 @@ export class Vault extends VaultValues {
   static create(
     path: string,
     name: string,
-    owner: { name: string; pub?: Buffer; sePub?: Buffer; ageRecipient?: string; priv?: Buffer },
+    owner: { name: string; pub?: Buffer; sePub?: Buffer; pq?: PqIdentity; ageRecipient?: string; priv?: Buffer },
   ): Vault {
     const dek = newDek();
     const now = new Date().toISOString();
@@ -61,7 +65,11 @@ export class Vault extends VaultValues {
     let wrap: DekWrap;
     let recipient: Recipient;
 
-    if (owner.sePub && !owner.pub) {
+    if (owner.pq && !owner.pub) {
+      fp = pqFingerprint(owner.pq.pub);
+      wrap = wrapDekPq(dek, owner.pq.pub);
+      recipient = { name: owner.name, pk: encodePqPub(owner.pq.pub), role: "admin", addedAt: now, type: "pq" };
+    } else if (owner.sePub && !owner.pub) {
       fp = seFingerprint(owner.sePub);
       wrap = wrapDekP256(dek, owner.sePub);
       recipient = { name: owner.name, pk: encodeSePub(owner.sePub), role: "admin", addedAt: now, type: "se" };
@@ -75,7 +83,7 @@ export class Vault extends VaultValues {
       wrap = wrapDek(dek, owner.pub);
       recipient = { name: owner.name, pk: encodePub(owner.pub), role: "admin", addedAt: now, type: "x25519" };
     } else {
-      throw new Error("A vault needs a founding member: pass pub, sePub, or ageRecipient.");
+      throw new Error("A vault needs a founding member: pass pub, pq, sePub, or ageRecipient.");
     }
 
     const id = `vlt_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -91,9 +99,12 @@ export class Vault extends VaultValues {
     const v = new Vault(path, data);
     v.dekCache = { fp, dek };
     v.trusted = { generation: 1, dek };
-    // Signed from birth when the founder can sign: the whole point of v3 is
-    // that there is never an unsigned moment for someone to slip into.
-    if (owner.pub && owner.priv) {
+    // Signed from birth when the founder can sign: PQ founders start at hush/v4,
+    // X25519 founders start at hush/v3.
+    if (owner.pq && !owner.pub) {
+      v.opener = { pq: owner.pq };
+      v.upgradeToV4(v.opener);
+    } else if (owner.pub && owner.priv) {
       v.opener = { pub: owner.pub, priv: owner.priv };
       v.upgradeToV3(v.opener);
     }
@@ -199,6 +210,12 @@ export class Vault extends VaultValues {
     }
 
     this.beginHeaderChange(id);
+    // Adding a post-quantum X-Wing member automatically promotes a signed
+    // vault to hush/v4 (which declares PQ support and signs set restrictions).
+    if (parsed.type === "pq" && this.signed && this.data.scheme !== SCHEME_V4) {
+      this.data.scheme = SCHEME_V4;
+      delete this.data.signature;
+    }
     const now = new Date().toISOString();
     const recipient: Recipient = {
       name,
@@ -514,7 +531,7 @@ export class Vault extends VaultValues {
         canDecrypt: r.sets
           ? r.sets.some((env) => Boolean(this.data.setKeys?.[env]?.wraps[fp]))
           : Boolean(this.data.dek.wraps[fp]),
-        kind: r.type === "se" ? "se" : r.type === "age" || isAgeRecipient(r.pk) ? "age" : "x25519",
+        kind: r.type === "pq" ? "pq" : r.type === "se" ? "se" : r.type === "age" || isAgeRecipient(r.pk) ? "age" : "x25519",
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
   }

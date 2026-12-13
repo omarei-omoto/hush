@@ -34,7 +34,7 @@
  * A conflicted key keeps *our* side in the merged file and is listed, so the
  * file stays a working vault while the choice is made (`hush merge pick`).
  */
-import { sealValue, openValue, newDek, SCHEME_V3, type Opener } from "./crypto.ts";
+import { sealValue, openValue, newDek, isSignedScheme, SCHEME_V4, type Opener } from "./crypto.ts";
 import { verifyHeader, headerOf, setKeyCommit, vaultKeyCommit } from "./header.ts";
 import { wrapFor } from "./vault-core.ts";
 import { Vault, type VaultFile, type SecretEntry, type EnvMeta, type DekWrap, type Recipient, type SetKey } from "./vault.ts";
@@ -162,21 +162,21 @@ export function mergeVaults(
   const B = new Side(theirsData, id, "theirs");
 
   // ------------------------------------------------------------ trust & rollback
-  // Never downgrade an already-signed v3 vault back to unsigned via merge.
-  // (A branch that upgrades a v2 base to v3 may still merge with a v2 sibling.)
-  const baseWasV3 = baseIsReal && O.data.scheme === SCHEME_V3;
-  if (baseWasV3 && (A.data.scheme !== SCHEME_V3 || B.data.scheme !== SCHEME_V3)) {
-    return refuse("one branch downgraded a signed (hush/v3) vault to unsigned — a merge will not drop a signature");
+  // Never downgrade an already-signed vault (v3 -> v2, v4 -> v3/v2) via merge.
+  const schemeVer = (s: string) => (s === SCHEME_V4 ? 4 : isSignedScheme(s) ? 3 : 2);
+  if (baseIsReal) {
+    const baseVer = schemeVer(O.data.scheme);
+    if (baseVer >= 3 && (schemeVer(A.data.scheme) < baseVer || schemeVer(B.data.scheme) < baseVer)) {
+      return refuse(`one branch downgraded a signed (${O.data.scheme}) vault — a merge will not drop signature coverage`);
+    }
   }
-  const anyV3 = O.data.scheme === SCHEME_V3 || A.data.scheme === SCHEME_V3 || B.data.scheme === SCHEME_V3;
+  const anySigned = isSignedScheme(O.data.scheme) || isSignedScheme(A.data.scheme) || isSignedScheme(B.data.scheme);
   // On a signed vault, any header/membership/key change arriving from `theirs`
   // must carry a valid signature from an admin already recognized by the base
-  // (or by `ours` when there is no common ancestor). Without this check, an
-  // unsigned PR branch could add an attacker as admin or swap keys and trick a
-  // merging admin into wrapping the real DEK and signing the forged header.
-  if (anyV3) {
+  // (or by `ours` when there is no common ancestor).
+  if (anySigned) {
     const theirsChangedHeader = baseIsReal ? !same(headerOf(B.data), headerOf(O.data)) : !same(headerOf(B.data), headerOf(A.data));
-    if (theirsChangedHeader && B.data.scheme === SCHEME_V3) {
+    if (theirsChangedHeader && isSignedScheme(B.data.scheme)) {
       const checkB = verifyHeader(B.data);
       if (!checkB.ok) {
         return refuse(`the other branch changed who can read this vault without a valid admin signature (${checkB.why})`);
@@ -191,7 +191,7 @@ export function mergeVaults(
       return refuse("the other branch changed who can read this vault without a valid admin signature");
     }
     const oursChangedHeader = baseIsReal && !same(headerOf(A.data), headerOf(O.data));
-    if (oursChangedHeader && A.data.scheme === SCHEME_V3) {
+    if (oursChangedHeader && isSignedScheme(A.data.scheme)) {
       const checkA = verifyHeader(A.data);
       if (!checkA.ok) {
         return refuse(`this branch changed who can read this vault without a valid admin signature (${checkA.why})`);
@@ -490,7 +490,7 @@ export function mergeVaults(
     if (Object.keys(setKeys).length) data.setKeys = setKeys;
 
     // ------------------------------------------------------------ signature
-    if (data.scheme === SCHEME_V3) {
+    if (isSignedScheme(data.scheme)) {
       // A branch's signature still holds if the merged header is exactly that
       // branch's — the common case, where only values differed.
       for (const sig of [lead.data.signature, other.data.signature]) {

@@ -11,17 +11,19 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 import {
-  SCHEME, SCHEME_V2, SCHEME_V3, wrapDek, unwrapDek, decodePub, encodePub, encodeSpk, fingerprint, ValidationError,
-  isSeRecipient, decodeSePub, encodeSePub, seFingerprint, wrapDekP256, unwrapDekP256, type Opener,
+  SCHEME, SCHEME_V2, SCHEME_V3, SCHEME_V4, isSignedScheme, wrapDek, unwrapDek, decodePub, encodePub, encodeSpk, fingerprint, ValidationError,
+  isSeRecipient, decodeSePub, encodeSePub, seFingerprint, wrapDekP256, unwrapDekP256,
+  PQ_PK_PREFIX, XWING_PUB_BYTES, isPqRecipient, decodePqPub, encodePqPub, pqFingerprint, wrapDekPq, unwrapDekPq, signerForPqIdentity,
+  type Opener,
 } from "./crypto.ts";
 import { enclaveAgree } from "./enclave.ts";
 import { isAgeRecipient, ageFingerprint, wrapDekWithAge, unwrapDekWithAge } from "./age.ts";
 import { signerFor } from "./identity.ts";
 import { signHeader, verifyHeader, vaultKeyCommit } from "./header.ts";
-import { withVaultLock, writeFileAtomic, assertVaultShape, hashOf, describeOpener, candidatesOf, safeText, isAgeWrap, isSeWrap, type VaultFile, type Recipient, type EnvMeta, type DekWrap } from "./vault-files.ts";
+import { withVaultLock, writeFileAtomic, assertVaultShape, hashOf, describeOpener, candidatesOf, safeText, isAgeWrap, isSeWrap, isPqWrap, type VaultFile, type Recipient, type EnvMeta, type DekWrap } from "./vault-files.ts";
 import { parseJson } from "./json.ts";
 
-export const SCHEMES = [SCHEME, SCHEME_V2, SCHEME_V3];
+export const SCHEMES = [SCHEME, SCHEME_V2, SCHEME_V3, SCHEME_V4];
 
 /**
  * What a trust check needs to see of a vault: who can open it, the data key
@@ -67,12 +69,21 @@ export function setTrustHook(hook: TrustHook | null): void {
  * encryption key and the signing key together — what `hush id` prints since
  * 1.0), or an age recipient.
  */
-export function parseMemberKey(input: string): { type: "x25519" | "age" | "se"; pk: string; fp: string; pub?: Buffer; spk?: string } {
+export function parseMemberKey(input: string): { type: "x25519" | "age" | "se" | "pq"; pk: string; fp: string; pub?: Buffer; spk?: string } {
   const t = input.trim();
   if (isAgeRecipient(t)) return { type: "age", pk: t, fp: ageFingerprint(t) };
   if (isSeRecipient(t)) {
     const pub = decodeSePub(t);
     return { type: "se", pk: encodeSePub(pub), fp: seFingerprint(pub), pub };
+  }
+  if (isPqRecipient(t)) {
+    const raw = Buffer.from(t.slice(PQ_PK_PREFIX.length), "base64url");
+    if (raw.length === XWING_PUB_BYTES + 32) {
+      const pub = decodePqPub(encodePqPub(raw.subarray(0, XWING_PUB_BYTES)));
+      return { type: "pq", pk: encodePqPub(pub), fp: pqFingerprint(pub), pub, spk: encodeSpk(raw.subarray(XWING_PUB_BYTES)) };
+    }
+    const pub = decodePqPub(t);
+    return { type: "pq", pk: encodePqPub(pub), fp: pqFingerprint(pub), pub };
   }
   if (!t.startsWith("hush_pk_")) throw new ValidationError(`not a hush public key or an age recipient: ${t.slice(0, 16)}…`);
   const raw = Buffer.from(t.slice(8), "base64url");
@@ -88,29 +99,33 @@ export function parseMemberKey(input: string): { type: "x25519" | "age" | "se"; 
 export function memberKeyString(id: Opener): string {
   const signer = signerFor(id);
   if (id.pub && signer) return "hush_pk_" + Buffer.concat([id.pub, signer.spk]).toString("base64url");
+  if (id.pq) {
+    const pqSigner = signerForPqIdentity(id.pq);
+    return PQ_PK_PREFIX + Buffer.concat([id.pq.pub, pqSigner.spk]).toString("base64url");
+  }
   return describeOpener(id);
 }
 
 /**
- * The signing key that goes with one recipient: the key derived from an
- * X25519 identity, or — for an age (hardware) recipient, which cannot sign —
- * this machine's stored signing key. An opener can hold both at once, mid-way
- * through moving to hardware, so the recipient decides which.
+ * The signing key that goes with one recipient: derived for software X25519 or
+ * post-quantum X-Wing identities, or this machine's stored signing key for
+ * hardware (age / Secure Enclave) recipients.
  */
 function signerOf(id: Opener, r: Recipient, create = false) {
-  // Neither a hardware age key nor an enclave key can sign; both sign with
-  // this machine's stored signing key (identity.ts).
+  if (r.type === "pq" || isPqRecipient(r.pk)) return id.pq ? signerForPqIdentity(id.pq) : null;
   if (r.type === "age" || isAgeRecipient(r.pk)) return signerFor({ age: id.age }, create);
   if (r.type === "se" || isSeRecipient(r.pk)) return signerFor({ se: id.se }, create);
   return id.pub && id.priv ? signerFor({ pub: id.pub, priv: id.priv }) : null;
 }
 
 export const wrapFor = (key: Buffer, r: Recipient): DekWrap =>
-  r.type === "age" || isAgeRecipient(r.pk)
-    ? { age: wrapDekWithAge(key, r.pk) }
-    : r.type === "se" || isSeRecipient(r.pk)
-      ? wrapDekP256(key, decodeSePub(r.pk))
-      : wrapDek(key, decodePub(r.pk));
+  r.type === "pq" || isPqRecipient(r.pk)
+    ? wrapDekPq(key, decodePqPub(r.pk))
+    : r.type === "age" || isAgeRecipient(r.pk)
+      ? { age: wrapDekWithAge(key, r.pk) }
+      : r.type === "se" || isSeRecipient(r.pk)
+        ? wrapDekP256(key, decodeSePub(r.pk))
+        : wrapDek(key, decodePub(r.pk));
 
 export abstract class VaultCore {
   readonly path: string;
@@ -162,9 +177,9 @@ export abstract class VaultCore {
     this.data = data;
   }
 
-  /** hush/v3: the header is signed by an admin. */
+  /** hush/v3 or hush/v4: the header is signed by an admin. */
   get signed(): boolean {
-    return this.data.scheme === SCHEME_V3;
+    return isSignedScheme(this.data.scheme);
   }
 
   /**
@@ -251,6 +266,7 @@ export abstract class VaultCore {
   }
 
   protected unwrap(wrap: DekWrap, id: Opener): Buffer {
+    if (isPqWrap(wrap)) return unwrapDekPq(wrap, id.pq!);
     // An age wrap may be backed by a YubiKey or the Secure Enclave, and an
     // enclave wrap always is, so this line is where the human gets prompted to
     // touch something.
@@ -368,7 +384,7 @@ export abstract class VaultCore {
       // On a signed vault loaded from disk (not an unsaved in-memory edit),
       // check the header BEFORE touching hardware keys so a forged file never
       // prompts Touch ID or blinks a YubiKey.
-      if (this.data.scheme === SCHEME_V3 && trustHook && !this.structural && !this.trusted) {
+      if (isSignedScheme(this.data.scheme) && trustHook && !this.structural && !this.trusted) {
         const hdr = verifyHeader(this.data);
         if (!hdr.ok) trustHook.verify(this.trustView(Buffer.alloc(32)));
       }
@@ -404,7 +420,7 @@ export abstract class VaultCore {
       if (!wrap) continue;
       const cached = this.setKeyCache.get(env);
       if (cached?.fp === c.fp) return cached.key;
-      if (this.data.scheme === SCHEME_V3 && trustHook && !this.structural && !this.trustedSets.has(env)) {
+      if (isSignedScheme(this.data.scheme) && trustHook && !this.structural && !this.trustedSets.has(env)) {
         const hdr = verifyHeader(this.data);
         if (!hdr.ok) trustHook.verify(this.trustView(Buffer.alloc(32), env));
       }
@@ -520,6 +536,27 @@ export abstract class VaultCore {
     this.data.dek.commit = vaultKeyCommit(dek, this.data.id, this.data.dek.generation);
     me[1].spk = encodeSpk(signer.spk);
     this.data.scheme = SCHEME_V3;
+  }
+
+  /**
+   * Sign this vault as hush/v4 (post-quantum X-Wing capable + signed `onlyIn`
+   * / `project` set restrictions).
+   */
+  upgradeToV4(id: Opener): void {
+    if (this.data.scheme === SCHEME_V4) return;
+    const me = this.myRecipient(id);
+    if (!me || me[1].role !== "admin" || me[1].sets) {
+      throw new ValidationError(`Only an admin can upgrade vault "${safeText(this.data.name, 64)}" to hush/v4.`);
+    }
+    const signer = signerOf(id, me[1], true);
+    if (!signer) throw new ValidationError("This identity has no signing key.");
+    this.opener = id;
+    this.structural = true;
+    const dek = this.dek(id);
+    this.data.dek.commit = vaultKeyCommit(dek, this.data.id, this.data.dek.generation);
+    me[1].spk = encodeSpk(signer.spk);
+    this.data.scheme = SCHEME_V4;
+    delete this.data.signature;
   }
 
   /** A fresh instance over `parsed` with this instance's value edits applied — see saveLocked. */

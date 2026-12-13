@@ -39,7 +39,7 @@ import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { dekCommit, SCHEME_V3 } from "./crypto.ts";
+import { dekCommit, isSignedScheme, SCHEME_V4 } from "./crypto.ts";
 import { safeText, withoutControls, writeFileAtomic, type Vault, type TrustView } from "./vault.ts";
 import { verifyHeader, setKeyCommit } from "./header.ts";
 
@@ -80,6 +80,8 @@ interface Seen {
   admins?: Record<string, string>;
   /** This vault has been seen signed; an unsigned copy of it is a downgrade. */
   signed?: boolean;
+  /** Highest signed scheme version seen (3 for hush/v3, 4 for hush/v4); prevents v4 -> v3 downgrade. */
+  schemeVersion?: number;
 }
 
 const seenPath = (vaultId: string): string => {
@@ -429,7 +431,7 @@ export function pendingChanges(view: TrustView): Pending {
   }
 
   // On unsigned vaults, catch hidden key wraps with no authorized member behind them.
-  if (view.data.scheme !== SCHEME_V3) {
+  if (!isSignedScheme(view.data.scheme)) {
     const badWraps: string[] = [];
     for (const fp of Object.keys(view.data.dek.wraps)) {
       const r = Object.hasOwn(view.data.recipients, fp) ? view.data.recipients[fp] : undefined;
@@ -444,7 +446,11 @@ export function pendingChanges(view: TrustView): Pending {
     if (badWraps.length) pending.unlistedWraps = badWraps;
   }
 
-  if (view.data.scheme === SCHEME_V3) {
+  const nowVersion = view.data.scheme === SCHEME_V4 ? 4 : isSignedScheme(view.data.scheme) ? 3 : 2;
+  if (isSignedScheme(view.data.scheme)) {
+    if (seen?.schemeVersion && nowVersion < seen.schemeVersion) {
+      pending.downgraded = true;
+    }
     const check = verifyHeader(view.data);
     if (!check.ok) {
       pending.unsigned = { why: check.why };
@@ -486,7 +492,8 @@ export function recordTrusted(view: TrustView, opts: { noticed?: boolean } = {})
     const admin = full?.role === "admin" && full.ci !== true && !full.sets;
     recipients[fp] = { name: r.name, pk: r.pk, ...(admin ? { admin: true } : {}) };
   }
-  const signed = view.data.scheme === SCHEME_V3 && verifyHeader(view.data).ok;
+  const signed = isSignedScheme(view.data.scheme) && verifyHeader(view.data).ok;
+  const schemeVersion = view.data.scheme === SCHEME_V4 ? 4 : signed ? 3 : seen?.schemeVersion;
   const admins: Record<string, string> = {};
   if (signed) {
     for (const [fp, r] of Object.entries(view.data.recipients)) {
@@ -507,7 +514,7 @@ export function recordTrusted(view: TrustView, opts: { noticed?: boolean } = {})
     recipients: rolledBackDek || rolledBackSet ? (seen?.recipients ?? recipients) : recipients,
     commits,
     ...(Object.keys(setGenerations).length ? { setGenerations } : {}),
-    ...(signed && !rolledBackDek && !rolledBackSet ? { admins, signed: true } : {}),
+    ...(signed && !rolledBackDek && !rolledBackSet ? { admins, signed: true, schemeVersion: Math.max(seen?.schemeVersion ?? 0, schemeVersion ?? 3) } : {}),
     // The rollback mark only moves forward here; `hush verify --accept` is the
     // one deliberate way down.
     generation: seen && !newer ? seen.generation : dekGen,
@@ -610,7 +617,7 @@ export function acceptPending(view: TrustView, shown: Pending): void {
 export function unacceptedMembers(vault: Vault): string[] {
   const seen = readSeen(vault.data.id);
   if (!seen?.recipients) return [];
-  if (vault.data.scheme === SCHEME_V3) {
+  if (isSignedScheme(vault.data.scheme)) {
     const check = verifyHeader(vault.data);
     if (check.ok && trustedSigner(seen, check.by, vault.data.recipients[check.by]?.spk)) return [];
   }

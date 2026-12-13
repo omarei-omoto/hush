@@ -14,7 +14,7 @@
  * (`hush secure --hardware` does that for your own vaults), and then the
  * software key can be retired.
  */
-import { loadIdentity, createIdentity, signerFor, type ResolvedIdentity } from "../identity.ts";
+import { loadIdentity, createIdentity, createPqIdentity, loadPqIdentity, signerFor, type ResolvedIdentity } from "../identity.ts";
 import { encodeSpk, encodeSePub } from "../crypto.ts";
 import { createEnclaveIdentity, enclaveAvailable, loadEnclaveIdentity } from "../enclave.ts";
 import { memberKeyString } from "../vault.ts";
@@ -27,6 +27,12 @@ function show(id: ResolvedIdentity, heading: string): void {
   if (!id.pub) {
     const signer = signerFor(id);
     if (signer) info(cyan(encodeSpk(signer.spk)) + dim("   (signing key: an admin adds it with --spk)"));
+  }
+  // Side-by-side post-quantum X-Wing key: show it too.
+  if (id.pub && id.pq) {
+    info("");
+    info(bold("Your post-quantum X-Wing key (ML-KEM-768 + X25519):"));
+    info(cyan(memberKeyString({ pq: id.pq })));
   }
   // A software key and an enclave key side by side, mid-upgrade: show both.
   if (id.pub && id.se) {
@@ -67,8 +73,32 @@ function enclave(a: Args): void {
   info(dim(`On your own vaults, ${"`hush secure --hardware`"} adds it for you.`));
 }
 
+function pqId(a: Args): void {
+  const existing = loadPqIdentity();
+  let created = false;
+  let result: { pq: NonNullable<ResolvedIdentity["pq"]>; source: string };
+  if (existing && !bool(a, "force")) {
+    result = existing;
+    if (!bool(a, "quiet")) {
+      info(dim("This machine already has a post-quantum X-Wing identity (--force makes a new one)."));
+    }
+  } else {
+    result = createPqIdentity(bool(a, "force"));
+    created = true;
+  }
+  const key = memberKeyString({ pq: result.pq });
+  if (bool(a, "quiet")) return out(key);
+  if (created) info(`${green("✓")} post-quantum X-Wing identity created (ML-KEM-768 + X25519)  ${dim(`(stored in ${result.source})`)}`);
+  info("");
+  info(bold("Your post-quantum public key — send this to whoever runs the vault:"));
+  info(cyan(key));
+  info("");
+  info(dim("Upgrade the current vault to hush/v4 post-quantum hybrid encryption:  hush secure --pq"));
+}
+
 export async function cmdId(a: Args): Promise<void> {
   if (bool(a, "enclave")) return enclave(a);
+  if (bool(a, "pq")) return pqId(a);
   if (bool(a, "create")) {
     const id = createIdentity("default", bool(a, "force"));
     info(`${green("✓")} identity created  ${dim(`(stored in ${id.source})`)}`);

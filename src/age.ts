@@ -49,10 +49,11 @@ function isInsideCurrentRepo(binPath: string): boolean {
 /** Duplicated from identity.ts on purpose: importing it would make a cycle. */
 const hushHome = (): string => process.env.HUSH_HOME || join(homedir(), ".hush");
 
-/** An age recipient: `age1…` for native keys, `age1<plugin>1…` for hardware. */
+/** An age recipient: `age1…` for native keys, `age1pq1…` for hybrid PQ, `age1<plugin>1…` for hardware. */
 export const AGE_RECIPIENT_RE = /^age1[0-9a-z]{8,}$/;
 
 export const isAgeRecipient = (s: string): boolean => AGE_RECIPIENT_RE.test(s.trim());
+export const isAgePqRecipient = (s: string): boolean => /^age1pq1[0-9a-z]{32,}$/.test(s.trim());
 
 /** Stable id for an age recipient, so it can key the same maps as an X25519 one. */
 export const ageFingerprint = (recipient: string): string =>

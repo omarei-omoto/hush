@@ -164,9 +164,11 @@ export function makeProjectVault(hushDir: string, root: string, quiet = false): 
     hushDir,
     id.pub
       ? { name: memberName, pub: id.pub, priv: id.priv }
-      : id.se
-        ? { name: memberName, sePub: id.se.pub }
-        : { name: memberName, ageRecipient: id.age!.recipients[0] },
+      : id.pq
+        ? { name: memberName, pq: id.pq }
+        : id.se
+          ? { name: memberName, sePub: id.se.pub }
+          : { name: memberName, ageRecipient: id.age!.recipients[0] },
     vaultName,
   );
   if (created) {

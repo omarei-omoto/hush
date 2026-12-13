@@ -21,8 +21,8 @@
  */
 import { randomBytes } from "node:crypto";
 import {
-  canonicalJson, decodeSpk, newDek, openValue, sealValue, unwrapDek, verifySignature, wrapDek,
-  type Identity, type Signer,
+  canonicalJson, decodeSpk, newDek, openValue, sealValue, unwrapDek, unwrapDekPq, verifySignature,
+  wrapDek, wrapDekPq, XWING_PUB_BYTES, type Identity, type Opener, type PqWrap, type Signer, type Wrap,
 } from "./crypto.ts";
 import { parseJson } from "./json.ts";
 
@@ -43,7 +43,7 @@ export interface LeasePayload {
 
 export interface SealedLease {
   id: string;
-  wrap: ReturnType<typeof wrapDek>;
+  wrap: Wrap | PqWrap;
   sealed: ReturnType<typeof sealValue>;
   /** Optional Ed25519 signature by the broker's pinned signing key. */
   sig?: string;
@@ -67,9 +67,11 @@ export function sealLease(
   const payload: LeasePayload = { v: LEASE_VERSION, id, exp: now + LEASE_TTL_MS, ...fields };
   const dek = newDek();
   try {
+    const wrap: Wrap | PqWrap =
+      recipientPub.length === XWING_PUB_BYTES ? wrapDekPq(dek, recipientPub) : wrapDek(dek, recipientPub);
     const base: SealedLease = {
       id,
-      wrap: wrapDek(dek, recipientPub),
+      wrap,
       sealed: sealValue(dek, CONTEXT, id, JSON.stringify(payload), LEASE_VERSION),
     };
     if (signer) {
@@ -82,13 +84,13 @@ export function sealLease(
 }
 
 /**
- * Open a lease on the machine it was sealed for, and check it is the one that
- * was asked for: same command, same arguments, not expired, and signed by the
- * pinned broker key when one is provided. Throws otherwise.
+ * Open a lease on the machine it was sealed for (X25519 or post-quantum X-Wing),
+ * and check it is the one that was asked for: same command, same arguments, not
+ * expired, and signed by the pinned broker key when one is provided. Throws otherwise.
  */
 export function openLease(
   lease: SealedLease,
-  id: Identity,
+  id: Identity | Opener,
   expect: { command: string; args: string[] },
   now = Date.now(),
   brokerSpk?: string,
@@ -101,7 +103,13 @@ export function openLease(
     const ok = verifySignature(decodeSpk(brokerSpk), leaseSigInput(lease), Buffer.from(lease.sig, "base64url"));
     if (!ok) throw new Error("the lease's broker signature does not verify");
   }
-  const dek = unwrapDek(lease.wrap, id);
+  const dek = "pq" in lease.wrap && lease.wrap.pq === "xwing"
+    ? (() => {
+        const pq = "pq" in id ? id.pq : undefined;
+        if (!pq) throw new Error("this lease requires a post-quantum X-Wing identity");
+        return unwrapDekPq(lease.wrap, pq);
+      })()
+    : unwrapDek(lease.wrap as Wrap, { pub: id.pub!, priv: id.priv! });
   let payload: LeasePayload;
   try {
     payload = parseJson(openValue(dek, CONTEXT, lease.id, lease.sealed, LEASE_VERSION)) as LeasePayload;

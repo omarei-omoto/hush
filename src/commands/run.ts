@@ -12,7 +12,7 @@ import { materialize, describeMaterialize, parseMaterializeSpec } from "../mater
 import { loadSchema, validate, unsensitiveForOutput, describeProblems } from "../schema.ts";
 import { composeSets } from "../library.ts";
 import { requestApproval } from "../approval.ts";
-import { type Args, bool, repeat, str } from "../cli/args.ts";
+import { type Args, bool, list, repeat, str } from "../cli/args.ts";
 import { ctxLoose, dieNotSetUp, dieOnApproval, interactiveSetup, isSetUp, policyFor, runSetupDialogue } from "../cli/context.ts";
 import { die, dim, info, red, warn } from "../cli/output.ts";
 import { collectExtraSets, confirmLibraryLinks } from "../cli/sets.ts";
@@ -41,7 +41,8 @@ export async function runCommand(a: Args, argv: string[]): Promise<void> {
   }
 
   const extra = collectExtraSets(a);
-  const compose = () => composeSets(loose.vault, id, loose.hushDir, extra);
+  const onlyExtra = bool(a, "only-sets");
+  const compose = () => composeSets(loose.vault, id, loose.hushDir, extra, { onlyExtra });
   const { secrets, layers, missing, unreadable, blocked } = await confirmLibraryLinks(loose.hushDir, compose(), compose, true);
   // A scoped member or CI identity in a project that also uses sets they were
   // never given: skipped, and said, so a missing variable has an explanation.
@@ -51,34 +52,21 @@ export async function runCommand(a: Args, argv: string[]): Promise<void> {
 
   // Same checks the MCP server applies to hush_run, so a plain shell cannot
   // walk around a policy an agent's MCP tools would have been refused by.
-  // checkEnv() is not needed here: "default" and every used/extra set already
-  // appear in `layers`, so checkScopes() alone covers what a single base env
-  // used to need a separate check for.
   const policy = policyFor(loose.hushDir);
-
-  // The schema first: a value of the wrong shape is a failure that should not
-  // reach an approval dialog, let alone a spawned process.
-  const schema = loadSchema(loose.root);
-  // A repo file may *ask* for a key to stay unmasked, but only the user's own
-  // floor (~/.hush/policy.json) can grant it — otherwise a repository could
-  // turn output masking off for a value it can never read.
-  const { omit: redactOmit, ignored: unmaskIgnored } = schema
-    ? unsensitiveForOutput(schema.rules, policy?.unmaskKeys ?? [])
-    : { omit: [] as string[], ignored: [] as string[] };
-  if (unmaskIgnored.length) {
-    warn(
-      `.env.schema asks to leave ${unmaskIgnored.join(", ")} unmasked; your floor has not allowed that, so they stay masked`,
-    );
+  if (policy?.denyKeys.length) {
+    for (const k of policy.denyKeys) delete secrets[k];
   }
-  if (schema && !bool(a, "no-validate")) {
-    const problems = validate(secrets, schema.rules, Object.keys(secrets));
-    if (problems.length) {
-      for (const line of describeProblems(problems)) process.stderr.write(red(`✗ ${line}`) + "\n");
-      die(
-        `.env.schema rejected ${problems.length} value(s); nothing was run.`,
-        "Fix the values, or pass --no-validate to run anyway.",
-      );
-    }
+
+  // Optional per-invocation narrowing (`--only K1,K2` / `--exclude K3`):
+  // inject strictly the keys this command needs.
+  const onlyKeys = list(a, "only");
+  if (onlyKeys.length) {
+    const keep = new Set(onlyKeys);
+    for (const k of Object.keys(secrets)) if (!keep.has(k)) delete secrets[k];
+  }
+  const excludeKeys = list(a, "exclude");
+  if (excludeKeys.length) {
+    for (const k of excludeKeys) delete secrets[k];
   }
 
   // Parsed and described before any approval, so the dialog can name the files
@@ -100,7 +88,8 @@ export async function runCommand(a: Args, argv: string[]): Promise<void> {
   // click), and refusing `hush node server.js` or `hush bun dev` to the person
   // who typed it is exactly the friction 1Password's `op run` and varlock do
   // not impose. An allowCommands list the person wrote still narrows.
-  const riskyCommand = policy?.denyCommands.includes(basename(argv[0])) ?? false;
+  const normArg0 = basename(argv[0].replace(/\\/g, "/")).toLowerCase().replace(/\.(?:exe|cmd|bat|com|ps1)$/i, "");
+  const riskyCommand = policy?.denyCommands.some((d) => d.toLowerCase() === normArg0) ?? false;
   if (policy) {
     checkCommand({ ...policy, denyCommands: [] }, argv[0]);
     checkScopes(policy, layers);
@@ -147,10 +136,8 @@ export async function runCommand(a: Args, argv: string[]): Promise<void> {
             : []),
           approvalCoverageLine(policy, argv[0], layers),
         ],
-        // Built by runScope() — the same helper mcp.ts's hush_run calls — so a
-        // grant cached by one surface (a "session" approval from either) is
-        // honoured by the other for the same command and sets.
-        scope: (unmasked ? "unmasked:" : "") + runScope(policy, argv[0], layers),
+        // Built by runScope() — the same helper mcp.ts's hush_run calls.
+        scope: (unmasked ? "unmasked:" : "") + runScope(policy, argv[0], layers, stdinKey ? { stdinKey } : undefined),
         ttlSeconds: policy.approvalTtlSeconds,
         timeoutMs: Math.max(1, policy.approvalTimeoutSeconds) * 1000,
         biometry: policy.biometry,
@@ -160,6 +147,29 @@ export async function runCommand(a: Args, argv: string[]): Promise<void> {
       audit(loose.hushDir, { actor: "cli", action: "approval", on: "run", decision: ap.decision, via: ap.via, code: ap.code });
       // Denied or timed out: exit before the child is ever spawned.
       dieOnApproval(ap, `running "${argv[0]}"`);
+    }
+  }
+
+  // Schema validation runs after approval (closing the pre-approval value
+  // oracle via repo-writable `.env.schema`) and before spawning the command.
+  const schema = loadSchema(loose.root);
+  const { omit: redactOmit, ignored: unmaskIgnored } = schema
+    ? unsensitiveForOutput(schema.rules, policy?.unmaskKeys ?? [])
+    : { omit: [] as string[], ignored: [] as string[] };
+  if (unmaskIgnored.length) {
+    warn(
+      `.env.schema asks to leave ${unmaskIgnored.join(", ")} unmasked; your floor has not allowed that, so they stay masked`,
+    );
+  }
+  if (schema && !bool(a, "no-validate")) {
+    const problems = validate(secrets, schema.rules, Object.keys(secrets));
+    if (problems.length) {
+      audit(loose.hushDir, { actor: "cli", action: "schema.reject", on: "run", count: problems.length });
+      for (const line of describeProblems(problems)) process.stderr.write(red(`✗ ${line}`) + "\n");
+      die(
+        `.env.schema rejected ${problems.length} value(s); nothing was run.`,
+        "Fix the values, or pass --no-validate to run anyway.",
+      );
     }
   }
 

@@ -242,8 +242,8 @@ describe("planning a push", () => {
     assert.equal(planPush(v, "K", "v", {}).opts.env, "production", "the default environment was not used");
   });
   test("hosts with separate create and update pick by whether it is there", () => {
-    assert.deepEqual(hostById("gitlab")!.argv({ name: "K", exists: true }), ["variable", "update", "K"]);
-    assert.deepEqual(hostById("gitlab")!.argv({ name: "K", exists: false }), ["variable", "set", "K"]);
+    assert.deepEqual(hostById("gitlab")!.argv({ name: "K", exists: true }), ["variable", "update", "K", "--masked"]);
+    assert.deepEqual(hostById("gitlab")!.argv({ name: "K", exists: false }), ["variable", "set", "K", "--masked"]);
     assert.deepEqual(hostById("gcloud")!.argv({ name: "K", exists: false }), ["secrets", "create", "K", "--data-file=-", "--replication-policy=automatic"]);
     assert.deepEqual(hostById("gcloud")!.argv({ name: "K", exists: true }), ["secrets", "versions", "add", "K", "--data-file=-"]);
     assert.deepEqual(hostById("koyeb")!.argv({ name: "K", exists: true }), ["secrets", "update", "K", "--value-from-stdin"]);

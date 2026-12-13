@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { type Args, bool, list, str } from "../cli/args.ts";
 import { bold, cyan, die, dim, info, warn, yellow } from "../cli/output.ts";
 import { brokerPolicy, createBroker, HUSH_CAP } from "../broker.ts";
-import { cachedWhois, tailnetAddresses, tailnetCert, tailnetIPv4, tailnetName, whois } from "../tailscale.ts";
+import { cachedWhois, tailnetAddresses, tailnetCert, tailnetCertAsync, tailnetIPv4, tailnetName, whois } from "../tailscale.ts";
 import { approvalPromptAvailable } from "../approval.ts";
 import { pairedApprovers } from "../relay.ts";
 import { hushHome } from "../identity.ts";
@@ -97,13 +97,16 @@ export async function cmdServe(a: Args): Promise<void> {
     allow,
     whois: cachedWhois(),
     selfAddresses: tailnetAddresses(),
+    ...(dns ? { selfNode: dns } : {}),
     ...(tls ? { tls } : {}),
   });
-  // Certificates last 90 days; `tailscale cert` renews near the end, so ask daily.
+  // Certificates last 90 days; `tailscale cert` renews near the end, so ask daily
+  // asynchronously so renewal never blocks the broker's event loop.
   if (tls && dns) {
     setInterval(() => {
-      const fresh = tailnetCert(dns, certDir);
-      if (!("error" in fresh)) (server as import("node:https").Server).setSecureContext(fresh);
+      void tailnetCertAsync(dns, certDir).then((fresh) => {
+        if (!("error" in fresh)) (server as import("node:https").Server).setSecureContext(fresh);
+      });
     }, 24 * 3600 * 1000).unref();
   }
   await new Promise<void>((resolve, reject) => {

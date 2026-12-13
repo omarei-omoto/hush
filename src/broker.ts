@@ -18,20 +18,24 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createTlsServer } from "node:https";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { TOOLS, type Policy } from "./mcp.ts";
 import { callTool, errText, type Ctx } from "./mcp-tools.ts";
 import { admits, callerName, type TailnetCaller } from "./tailscale.ts";
 import { audit, ValidationError } from "./vault.ts";
 import { VERSION } from "./version.ts";
 import type { Composed } from "./library.ts";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { parseMemberKey } from "./vault-core.ts";
 import { requestApproval } from "./approval.ts";
-import { checkCommand, runScope } from "./policy.ts";
+import { checkCommand, checkScopes, runScope } from "./policy.ts";
 import { sealLease } from "./lease.ts";
 import { parseJson } from "./json.ts";
+import { hushHome } from "./identity.ts";
+import { writeFileAtomic } from "./vault-files.ts";
+import { encodeSpk, signerFromSeed, type Signer } from "./crypto.ts";
+import { restrictToOwner } from "./platform.ts";
 
 /** A machine allowed to take leases: its hush key, and who enrolled it. */
 export interface LeaseDevice {
@@ -45,11 +49,43 @@ export interface LeaseDevice {
   at: string;
 }
 
-const devicesFile = (hushDir: string): string => join(hushDir, "broker-devices.json");
+/**
+ * Enrolled lease devices live under `~/.hush/broker/`, never inside a
+ * repository's `.hush/` directory, so a cloned repo cannot pre-enroll keys or
+ * observe enrollment state.
+ */
+function devicesFile(hushDir: string): string {
+  let key = resolve(hushDir);
+  try {
+    key = realpathSync(hushDir);
+  } catch { /* directory may not exist yet */ }
+  const id = createHash("sha256").update(key).digest("hex").slice(0, 16);
+  return join(hushHome(), "broker", `${id}-devices.json`);
+}
+
+function loadBrokerSigner(): Signer {
+  const dir = join(hushHome(), "broker");
+  const path = join(dir, "signer.json");
+  if (existsSync(path)) {
+    try {
+      const raw = parseJson(readFileSync(path, "utf8")) as { seed?: string };
+      if (typeof raw.seed === "string") {
+        const seed = Buffer.from(raw.seed, "base64url");
+        if (seed.length === 32) return signerFromSeed(seed);
+      }
+    } catch { /* fall through to regenerate */ }
+  }
+  const seed = randomBytes(32);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileAtomic(path, JSON.stringify({ seed: seed.toString("base64url") }) + "\n", 0o600);
+  restrictToOwner(path);
+  return signerFromSeed(seed);
+}
 
 export function loadDevices(hushDir: string): LeaseDevice[] {
   try {
-    const list = existsSync(devicesFile(hushDir)) ? JSON.parse(readFileSync(devicesFile(hushDir), "utf8")) : [];
+    const file = devicesFile(hushDir);
+    const list = existsSync(file) ? parseJson(readFileSync(file, "utf8")) : [];
     return Array.isArray(list) ? list.filter((d) => d && typeof d.fp === "string" && typeof d.node === "string") : [];
   } catch {
     return [];
@@ -57,9 +93,10 @@ export function loadDevices(hushDir: string): LeaseDevice[] {
 }
 
 function saveDevices(hushDir: string, devices: LeaseDevice[]): void {
-  const tmp = `${devicesFile(hushDir)}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(devices, null, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, devicesFile(hushDir));
+  const file = devicesFile(hushDir);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileAtomic(file, JSON.stringify(devices, null, 2) + "\n", 0o600);
+  restrictToOwner(file);
 }
 
 export interface BrokerOptions {
@@ -79,6 +116,8 @@ export interface BrokerOptions {
    * identity of its own, so it is refused (see the handler).
    */
   selfAddresses?: string[];
+  /** This machine's own tailnet DNS name, checked after whois as belt-and-suspenders. */
+  selfNode?: string;
 }
 
 /**
@@ -103,7 +142,10 @@ export function brokerPolicy(loaded: Policy, withoutApproval: boolean): { policy
       hint: 'List the APIs the keys are for in the vault\'s policy.json, e.g. "allowHosts": ["api.stripe.com"].',
     };
   }
-  return { policy: { ...loaded, requireApproval: loaded.requireApproval.filter((x) => x !== "request") } };
+  // --without-approval relaxes hush_request (which allowHosts bounds), never
+  // lease enrollment ("add") or issuing raw-secret leases ("run").
+  const keep = [...new Set([...loaded.requireApproval.filter((x) => x !== "request"), "add", "run"])];
+  return { policy: { ...loaded, requireApproval: keep } };
 }
 
 const OFFERED = new Set(["hush_list_sets", "hush_request"]);
@@ -298,6 +340,8 @@ export function createBroker(o: BrokerOptions): Server {
   const policy = o.base.policy;
   const timeoutMs = Math.max(1, policy.approvalTimeoutSeconds) * 1000;
   const personOf = (c: TailnetCaller) => (c.tags.length ? {} : { approverFor: c.login });
+  const brokerSigner = loadBrokerSigner();
+  const sameDevice = (d: LeaseDevice, caller: TailnetCaller) => (d.nodeId ? d.nodeId === caller.id : d.node === caller.node);
 
   /** A hush public key from a request body, X25519 only for now. */
   const keyFrom = (body: Record<string, unknown>) => {
@@ -320,8 +364,13 @@ export function createBroker(o: BrokerOptions): Server {
     if (!key) return { status: 400, body: { error: "pub must be this machine's hush key (hush id); hardware keys cannot take leases yet" } };
     const who = callerName(caller);
     const name = typeof body.name === "string" ? body.name.replace(/[^\w .@-]/g, "").slice(0, 40) : caller.node.split(".")[0];
-    // Enrolling is a trust decision, gated like adding a key: on by default,
-    // off only where the vault's policy turned "add" approvals off.
+    const existing = loadDevices(o.base.hushDir);
+    const conflict = existing.find((d) => d.fp === key.fp && (d.login !== caller.login || !sameDevice(d, caller)));
+    if (conflict) {
+      return { status: 409, body: { error: "that hush key is already enrolled by another machine or user" } };
+    }
+    // Enrolling is the broker owner's trust decision (never delegated to the
+    // requesting peer's own device via approverFor), gated like adding a key.
     const ap = !policy.requireApproval.includes("add")
       ? { decision: "once" as const, via: "none" as const, code: "-", note: undefined }
       : await requestApproval(o.base.hushDir, {
@@ -333,7 +382,6 @@ export function createBroker(o: BrokerOptions): Server {
       timeoutMs,
       biometry: policy.biometry,
       sessionGrant: false,
-      ...personOf(caller),
     });
     if (ap.via !== "none" || ap.decision !== "once") {
       audit(o.base.hushDir, { actor: "broker", action: "approval", on: "lease-enroll", decision: ap.decision, via: ap.via, code: ap.code, caller: who });
@@ -341,11 +389,11 @@ export function createBroker(o: BrokerOptions): Server {
     if (ap.decision === "deny" || ap.decision === "timeout") {
       return { status: 403, body: { error: ap.note ?? (ap.decision === "timeout" ? "nobody answered the approval" : "enrollment was denied"), code: ap.code } };
     }
-    const devices = loadDevices(o.base.hushDir).filter((d) => d.fp !== key.fp);
+    const devices = loadDevices(o.base.hushDir).filter((d) => !(d.fp === key.fp && d.login === caller.login && sameDevice(d, caller)));
     devices.push({ fp: key.fp, pub: key.pk, login: caller.login, node: caller.node, ...(caller.id ? { nodeId: caller.id } : {}), name, at: new Date().toISOString() });
     saveDevices(o.base.hushDir, devices);
     audit(o.base.hushDir, { actor: "broker", action: "lease-enroll", fp: key.fp, caller: who });
-    return { status: 200, body: { enrolled: true, fingerprint: key.fp, code: ap.code } };
+    return { status: 200, body: { enrolled: true, fingerprint: key.fp, brokerSpk: encodeSpk(brokerSigner.spk), code: ap.code } };
   }
 
   /** One lease: an enrolled key, a permitted set, an allowed command, a person's yes. */
@@ -355,8 +403,7 @@ export function createBroker(o: BrokerOptions): Server {
     const who = callerName(caller);
     // Bound to the device's stable ID where there is one: a later device that
     // is given the same name is not the device that was enrolled.
-    const sameDevice = (d: LeaseDevice) => (d.nodeId ? d.nodeId === caller.id : d.node === caller.node);
-    const device = loadDevices(o.base.hushDir).find((d) => d.fp === key.fp && sameDevice(d) && d.login === caller.login);
+    const device = loadDevices(o.base.hushDir).find((d) => d.fp === key.fp && sameDevice(d, caller) && d.login === caller.login);
     if (!device) return { status: 403, body: { error: "this machine is not enrolled for leases here", enroll: true } };
 
     const command = typeof body.command === "string" ? body.command : "";
@@ -369,6 +416,7 @@ export function createBroker(o: BrokerOptions): Server {
       // are refused, because they can print or send every injected value.
       checkCommand(policy, command);
       resolved = composeFor(permitted)(asked);
+      checkScopes(policy, resolved.layers);
     } catch (e) {
       return { status: 403, body: { error: (e as Error).message } };
     }
@@ -389,6 +437,9 @@ export function createBroker(o: BrokerOptions): Server {
         ttlSeconds: policy.approvalTtlSeconds,
         timeoutMs,
         biometry: policy.biometry,
+        // One-shot: every lease sends real credentials off the broker, so each
+        // lease asks fresh rather than riding a cached session window.
+        sessionGrant: false,
         ...personOf(caller),
       });
       audit(o.base.hushDir, { actor: "broker", action: "approval", on: "lease", decision: ap.decision, via: ap.via, code: ap.code, caller: who });
@@ -397,7 +448,7 @@ export function createBroker(o: BrokerOptions): Server {
       }
     }
 
-    const sealed = sealLease({ command, args, sets: resolved.layers, secrets }, Buffer.from(key.pub!));
+    const sealed = sealLease({ command, args, sets: resolved.layers, secrets }, Buffer.from(key.pub!), Date.now(), brokerSigner);
     audit(o.base.hushDir, { actor: "broker", action: "lease", id: sealed.id, command, sets: resolved.layers, sent: Object.keys(secrets), caller: who });
     return { status: 200, body: sealed };
   }
@@ -429,12 +480,16 @@ export function createBroker(o: BrokerOptions): Server {
         audit(o.base.hushDir, { actor: "broker", action: "refused", reason: "not a tailnet peer", from: addr });
         return send(res, 403, { error: "not a tailnet peer" });
       }
+      if (o.selfNode && caller.node.toLowerCase() === o.selfNode.toLowerCase()) {
+        audit(o.base.hushDir, { actor: "broker", action: "refused", reason: "same machine", from: addr });
+        return send(res, 403, { error: "the broker does not answer this machine itself; use hush directly here" });
+      }
       const permitted = permittedSets(o, caller);
       if (!permitted) {
         audit(o.base.hushDir, { actor: "broker", action: "refused", reason: "not allowed", caller: callerName(caller) });
         return send(res, 403, { error: `${callerName(caller)} is not allowed to use this broker` });
       }
-      if (!String(req.headers["content-type"] ?? "").startsWith("application/json")) {
+      if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
         return send(res, 415, { error: "send application/json" });
       }
 

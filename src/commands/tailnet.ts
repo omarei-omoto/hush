@@ -15,7 +15,7 @@
 import { existsSync } from "node:fs";
 import { type Args, bool, list, str } from "../cli/args.ts";
 import { bold, die, dim, green, info, red, warn } from "../cli/output.ts";
-import { ctxLoose, policyFor } from "../cli/context.ts";
+import { ctxLoose, dieOnApproval, policyFor } from "../cli/context.ts";
 import { askLine } from "../cli/prompts.ts";
 import { Vault, audit, locateProject } from "../vault.ts";
 import { requireIdentity } from "../identity.ts";
@@ -36,9 +36,12 @@ const ADMIN_URL = "https://login.tailscale.com/admin/acls/file";
  * API access token: it can be limited to the policy file, and what hush uses
  * of it lasts an hour.
  */
-function findKey(a: Args): { cred: TailscaleCredential; where: string } | null {
+function findKey(a: Args): { cred: TailscaleCredential; where: string; denied?: boolean } | null {
   const only = str(a, "use");
   const id = requireIdentity();
+  const loose = ctxLoose(a);
+  const policy = policyFor(loose.hushDir);
+  const deniedKeys = new Set(policy?.denyKeys ?? []);
   const vaults: string[] = [];
   const loc = locateProject(process.cwd());
   if (loc?.hasVault) vaults.push(loc.vaultPath);
@@ -56,15 +59,37 @@ function findKey(a: Args): { cred: TailscaleCredential; where: string } | null {
       const where = `${v.data.name} · ${s.label || s.name}`;
       try {
         if (s.keys.includes(OAUTH_ID) && s.keys.includes(OAUTH_SECRET)) {
+          if (deniedKeys.has(OAUTH_ID) || deniedKeys.has(OAUTH_SECRET)) die(`Policy forbids access to ${OAUTH_ID}/${OAUTH_SECRET}.`);
           return { cred: { kind: "oauth", clientId: v.get(id, s.name, OAUTH_ID), clientSecret: v.get(id, s.name, OAUTH_SECRET) }, where };
         }
-        if (!token && s.keys.includes(KEY_NAME)) token = { cred: { kind: "token", token: v.get(id, s.name, KEY_NAME) }, where };
+        if (!token && s.keys.includes(KEY_NAME)) {
+          if (deniedKeys.has(KEY_NAME)) die(`Policy forbids access to ${KEY_NAME}.`);
+          token = { cred: { kind: "token", token: v.get(id, s.name, KEY_NAME) }, where };
+        }
       } catch {
         continue;
       }
     }
   }
   return token;
+}
+
+/** Require approval before talking to api.tailscale.com when a policy gates requests. */
+async function approveTailscaleRead(a: Args, what: string): Promise<void> {
+  const loose = ctxLoose(a);
+  const policy = policyFor(loose.hushDir);
+  if (!policy?.requireApproval.includes("request")) return;
+  const ap = await requestApproval(loose.hushDir, {
+    action: "request",
+    summary: `Call Tailscale API: ${what}`,
+    detail: ["Via:  api.tailscale.com, with your stored Tailscale credential"],
+    scope: `tailnet-api:${what}`,
+    ttlSeconds: policy.approvalTtlSeconds,
+    timeoutMs: Math.max(1, policy.approvalTimeoutSeconds) * 1000,
+    biometry: policy.biometry,
+    sessionGrant: false,
+  });
+  dieOnApproval(ap, what);
 }
 
 /** The API, with what hush noticed about the credential said once. */
@@ -115,6 +140,7 @@ async function confirmChange(a: Args, summary: string, detail: string[], scope: 
 
 /** Preview, validate, and (with --apply) save one edit to the policy file. */
 async function edit(a: Args, api: PolicyApi, change: (text: string) => string, what: { summary: string; detail: string[]; scope: string; done: string }): Promise<void> {
+  await approveTailscaleRead(a, "read and validate tailnet policy");
   const { text, etag } = await api.get();
   const next = change(text);
   info("");
@@ -180,6 +206,7 @@ export async function cmdTailnet(
       noKey("read them");
       return;
     }
+    await approveTailscaleRead(a, "list tailnet grants");
     const { text } = await apiWith(key, make).get();
     const mine = hushGrants(text);
     if (!mine.length) return info(dim("No grants written by hush in your tailnet's policy file."));

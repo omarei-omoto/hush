@@ -20,7 +20,7 @@
  * Files are read in chunks with an overlap, so a value split across two reads
  * is still found, and counted once.
  */
-import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { join, extname } from "node:path";
 import { platform as osPlatform } from "node:os";
 import { KEY_PREFIXES, KEY_SOURCE, boundedLeft, serviceOf } from "./agent-configs.ts";
@@ -226,7 +226,7 @@ export class Matcher {
     let size: number;
     try {
       fd = openSync(path, "r");
-      size = statSync(path).size;
+      size = fstatSync(fd).size;
     } catch {
       return hits;
     }
@@ -403,7 +403,11 @@ export async function scanTranscripts(
         current = undefined;
         resolve();
       });
-      w.on("exit", () => resolve());
+      w.on("exit", () => {
+        if (current !== undefined) queue.unshift(current);
+        current = undefined;
+        resolve();
+      });
     });
 
   await Promise.all(Array.from({ length: Math.min(opts.threads, queue.length) }, one));

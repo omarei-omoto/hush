@@ -28,13 +28,15 @@ describe("runScope", () => {
   // Bites: scoping only by the sets is exactly the bug this function fixes —
   // "Allow 15 min" for one command silently covering every other allowed
   // command sharing those sets.
-  test('"command" (the default) names the command\'s basename, not the whole path, plus the sets', () => {
+  test('"command" (the default) binds path-qualified commands distinctly from bare names', () => {
     const policy = { ...DEFAULT_POLICY, approvalScope: "command" as const };
-    // A JSON array, not a ":"/"+"-joined string: both parts may contain the
-    // separator, and a key that two different pairs share is an approval that
-    // covers something the human never saw. See the injectivity test below.
     assert.equal(runScope(policy, "npm", ["default"]), '["run","npm",["default"]]');
-    assert.equal(runScope(policy, "/usr/local/bin/npm", ["default", "work-fal"]), '["run","npm",["default","work-fal"]]');
+    assert.equal(runScope(policy, "/usr/local/bin/npm", ["default", "work-fal"]), '["run","/usr/local/bin/npm",["default","work-fal"]]');
+    assert.notEqual(
+      runScope(policy, "npm", ["default"]),
+      runScope(policy, "./npm", ["default"]),
+      "a local ./npm script must not share a cached grant with bare npm",
+    );
   });
 
   test('"sets" reproduces the pre-existing, command-agnostic shape', () => {
@@ -64,9 +66,10 @@ describe("runScope", () => {
 });
 
 describe("approvalCoverageLine", () => {
-  test('names the command\'s basename under "command" scope', () => {
+  test('names the command under "command" scope (preserving path-qualified commands)', () => {
     const policy = { ...DEFAULT_POLICY, approvalScope: "command" as const };
-    assert.equal(approvalCoverageLine(policy, "/usr/bin/npm", ["default"]), "Allow 15 min covers:  npm with default");
+    assert.equal(approvalCoverageLine(policy, "/usr/bin/npm", ["default"]), "Allow 15 min covers:  /usr/bin/npm with default");
+    assert.equal(approvalCoverageLine(policy, "npm", ["default"]), "Allow 15 min covers:  npm with default");
   });
 
   test('says "any command" under "sets" scope, and lists every set', () => {

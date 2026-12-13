@@ -71,6 +71,13 @@ export interface ApprovalRequest {
    */
   noRelay?: boolean;
   /**
+   * Do not read or populate this process's grant cache: used by the relay
+   * approver listener so it always prompts the human and returns a real
+   * `via: "biometry" | "dialog"` instead of a cached hit that lacks a
+   * fresh biometric proof.
+   */
+  noCache?: boolean;
+  /**
    * The tailnet login a broker request came from. When a device is paired
    * for that person, the request goes there, and not to this machine's
    * screen: the person whose agent asked is the one who should answer.
@@ -226,7 +233,7 @@ export async function requestApproval(
   // above `granted` for why "run" was not exempted from that.
   // One-shot requests (sessionGrant: false) never consume a cached window.
   const key = grantKey(hushDir, req.scope);
-  if (req.sessionGrant !== false) {
+  if (req.sessionGrant !== false && !req.noCache) {
     const until = granted.get(key);
     if (until && until > Date.now()) {
       granted.set(key, until);
@@ -266,7 +273,7 @@ export async function requestApproval(
       // one fingerprint approved every repeat for as long as approvals last.
       if (req.sessionGrant === false) return { decision: "once", code, cached: false, via: "biometry" };
       const expiresAt = Date.now() + req.ttlSeconds * 1000;
-      granted.set(key, expiresAt);
+      if (!req.noCache) granted.set(key, expiresAt);
       return { decision: "session", code, cached: false, via: "biometry" };
     }
     if (bio === "denied") {
@@ -320,7 +327,7 @@ export async function requestApproval(
     timeoutMs,
   );
 
-  if (decision === "session") {
+  if (decision === "session" && !req.noCache) {
     const expiresAt = Date.now() + req.ttlSeconds * 1000;
     granted.set(key, expiresAt);
   }

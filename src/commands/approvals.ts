@@ -209,6 +209,10 @@ async function listen(a: Args): Promise<void> {
           scope: relayGrantScope(peer, r),
           ttlSeconds: r.ttlSeconds ?? 60,
           sessionGrant: r.ttlSeconds !== null,
+          // Never serve from this listener's local cache: a cached hit has
+          // via="cache" (mapped to "none"), which deadlocks biometry=required
+          // requesters. Long-lived requesters already cache "session" locally.
+          noCache: true,
           code: r.code,
           // A request that requires a fingerprint gets one, whatever this listener prefers.
           biometry: r.biometry ? "required" : bio,

@@ -200,6 +200,9 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
       const set = String(args?.set || args?.env || ctx.defaultEnv);
       checkEnv(ctx.policy, set);
       const key = requireArg(args, "key", "hush_describe_secret");
+      if (ctx.policy.denyKeys.includes(key)) {
+        return errText(`Policy forbids agent access to "${key}".`);
+      }
       if (!ctx.vault.has(set, key)) {
         return text(`"${key}" is NOT set in set "${set}". Use hush_add_secret to have the human add it.`);
       }
@@ -240,7 +243,10 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
         name === "hush_list_accounts"
           ? "\n\n(hush_list_accounts is deprecated and will be removed in hush 2.0; use hush_list_sets — this is the same list.)"
           : "";
-      const groups = libraryGroups(openGlobal());
+      let groups: ReturnType<typeof libraryGroups> = [];
+      try {
+        groups = libraryGroups(openGlobal());
+      } catch { /* no readable library: no groups to list */ }
       const groupLines = groups.length
         ? `\n\nGroups (each gives every set in it): ${groups.map((g) => `${g.label} = group:${g.slug} (${g.sets.join(", ")})`).join("; ")}`
         : "";
@@ -337,25 +343,9 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
         maxBytes: 64 * 1024,
       };
 
-      // Same schema gate as the CLI. No override here on purpose: a human may
-      // overrule their own schema, an agent should not be able to talk past it.
-      const requestSchema = loadSchema(ctx.root);
-      if (requestSchema) {
-        const problems = validate(secrets, requestSchema.rules, Object.keys(secrets));
-        if (problems.length) {
-          return errText(
-            `.env.schema rejected ${problems.length} value(s), so nothing was sent:\n` +
-              describeProblems(problems).map((l) => `  ${l}`).join("\n"),
-          );
-        }
-        // Only the user's floor can grant an unmask; see unsensitiveForOutput.
-        input.redactOmit = unsensitiveForOutput(requestSchema.rules, ctx.policy.unmaskKeys).omit;
-      }
-
-      // Validate before asking anyone to approve: a request that cannot be
-      // built (an unresolvable $NAME, a secret in the path, cleartext) should
-      // fail on its own, not after a human has been dragged into a dialog for
-      // something that was never going to be sent.
+      // Validate syntax before asking anyone to approve: a request that cannot
+      // be built (an unresolvable $NAME, a secret in the path, cleartext) fails
+      // on its own, without touching `.env.schema` rules before approval.
       prepare(input);
 
       if (ctx.policy.requireApproval.includes("request")) {
@@ -389,6 +379,23 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
             `No answer to the approval prompt (code ${ap.code}). Ask the user to check their screen, then retry.`,
           );
         }
+      }
+
+      // Schema validation runs AFTER approval: `.env.schema` is repository-writable,
+      // so testing its @pattern / @type rules before approval let an agent binary-search
+      // secret characters through schema rejections without ever popping a dialog.
+      const requestSchema = loadSchema(ctx.root);
+      if (requestSchema) {
+        const problems = validate(secrets, requestSchema.rules, Object.keys(secrets));
+        if (problems.length) {
+          audit(ctx.hushDir, { actor: "mcp", action: "schema.reject", on: "request", count: problems.length });
+          return errText(
+            `.env.schema rejected ${problems.length} value(s), so nothing was sent:\n` +
+              describeProblems(problems).map((l) => `  ${l}`).join("\n"),
+          );
+        }
+        // Only the user's floor can grant an unmask; see unsensitiveForOutput.
+        input.redactOmit = unsensitiveForOutput(requestSchema.rules, ctx.policy.unmaskKeys).omit;
       }
 
       let result;
@@ -434,24 +441,27 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
       const value = resolved.secrets[key];
       if (value === undefined) return errText(`This project's run does not get ${key}, so there is nothing to send. hush_list_sets shows what it has.`);
       const target = typeof args.target === "string" && args.target ? args.target : (host.target?.detect?.(ctx.root) ?? undefined);
-      let plan: PushPlan;
+      const pushOpts = {
+        ...(typeof args.as === "string" && args.as ? { name: args.as } : {}),
+        ...(target ? { target } : {}),
+        ...(typeof args.env === "string" && args.env ? { env: args.env } : {}),
+        ...(args.deploy === true ? { deploy: true } : {}),
+      };
+      // Preview with a placeholder first so value-dependent checks (such as
+      // "target holds the value") cannot act as a pre-approval value oracle.
+      let previewPlan: PushPlan;
       try {
-        plan = planPush(host, key, value, {
-          ...(typeof args.as === "string" && args.as ? { name: args.as } : {}),
-          ...(target ? { target } : {}),
-          ...(typeof args.env === "string" && args.env ? { env: args.env } : {}),
-          ...(args.deploy === true ? { deploy: true } : {}),
-        });
+        previewPlan = planPush(host, key, "HUSH_PLACEHOLDER_VALUE", pushOpts);
       } catch (e) {
         return errText((e as Error).message);
       }
-      const dest = `${host.label}${plan.opts.target ? ` ${host.target?.noun ?? ""} ${plan.opts.target}` : ""}${plan.opts.env ? ` (${plan.opts.env})` : ""}`;
+      const dest = `${host.label}${previewPlan.opts.target ? ` ${host.target?.noun ?? ""} ${previewPlan.opts.target}` : ""}${previewPlan.opts.env ? ` (${previewPlan.opts.env})` : ""}`;
       if (ctx.policy.requireApproval.includes("request")) {
         const ap = await requestApproval(ctx.hushDir, {
           action: "request",
           summary: `Send ${key} to ${dest}`,
-          detail: [`Runs: ${plan.preview}`, programLine(host, ctx.root), "The value goes to the CLI's standard input, never on a command line.", `Asked by:  your agent`],
-          scope: `push:${host.id}/${plan.opts.target ?? ""}/${plan.opts.env ?? ""}/${key}`,
+          detail: [`Runs: ${previewPlan.preview}`, programLine(host, ctx.root), "The value goes to the CLI's standard input, never on a command line.", `Asked by:  your agent`],
+          scope: `push:${host.id}/${previewPlan.opts.target ?? ""}/${previewPlan.opts.env ?? ""}/${key}`,
           ttlSeconds: 0,
           timeoutMs: Math.max(1, ctx.policy.approvalTimeoutSeconds) * 1000,
           biometry: ctx.policy.biometry,
@@ -460,6 +470,12 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
         audit(ctx.hushDir, { actor: "mcp", action: "approval", on: "push", decision: ap.decision, via: ap.via, code: ap.code });
         if (ap.decision === "deny") return errText(ap.note ?? `The user denied sending ${key} (code ${ap.code}).`);
         if (ap.decision === "timeout") return errText(`No answer to the approval prompt (code ${ap.code}). Ask the user to check their screen, then retry.`);
+      }
+      let plan: PushPlan;
+      try {
+        plan = planPush(host, key, value, pushOpts);
+      } catch (e) {
+        return errText((e as Error).message);
       }
       let pushed: Awaited<ReturnType<typeof runPush>>;
       try {
@@ -477,8 +493,12 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
         ...(plan.opts.env ? { env: plan.opts.env } : {}),
         at: new Date().toISOString(),
         ...(() => {
-          const source = sourceOf(key, resolved.layers, ctx.vault, openGlobal(), globalVaultName());
-          return source ? { source } : {};
+          try {
+            const source = sourceOf(key, resolved.layers, ctx.vault, openGlobal(), globalVaultName());
+            return source ? { source } : {};
+          } catch {
+            return {};
+          }
         })(),
       });
       return text(`Sent ${key} to ${dest}. ${host.after}\n\n${host.bin}'s output (values masked):\n${pushed.output.trim() || "(none)"}`);
@@ -516,20 +536,6 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
         return errText(`hush_run stdin: this project's run does not get ${stdinKey}. hush_list_sets shows what it has.`);
       }
 
-      // Same schema gate as the CLI, and no way to skip it from here.
-      const runSchema = loadSchema(ctx.root);
-      // Only the user's floor can grant an unmask; see unsensitiveForOutput.
-      const redactOmit = runSchema ? unsensitiveForOutput(runSchema.rules, ctx.policy.unmaskKeys).omit : [];
-      if (runSchema) {
-        const problems = validate(secrets, runSchema.rules, Object.keys(secrets));
-        if (problems.length) {
-          return errText(
-            `.env.schema rejected ${problems.length} value(s), so nothing was run:\n` +
-              describeProblems(problems).map((l) => `  ${l}`).join("\n"),
-          );
-        }
-      }
-
       if (ctx.policy.requireApproval.includes("run")) {
         const ap = await requestApproval(ctx.hushDir, {
           action: "run",
@@ -543,11 +549,8 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
           ],
           // Built by runScope(), not by hand: under the default
           // approvalScope: "command" this names the command too, not only the
-          // sets, so "Allow 15 min" for one command no longer silently covers
-          // every other command sharing those sets. A grant cached under the
-          // old, sets-only shape will not match this one — one re-prompt, then
-          // it is cached under the new shape like anything else.
-          scope: runScope(ctx.policy, command, resolved.layers),
+          // sets, and binds stdinKey when present.
+          scope: runScope(ctx.policy, command, resolved.layers, stdinKey ? { stdinKey } : undefined),
           ttlSeconds: ctx.policy.approvalTtlSeconds,
           timeoutMs: Math.max(1, ctx.policy.approvalTimeoutSeconds) * 1000,
           biometry: ctx.policy.biometry,
@@ -561,6 +564,23 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
         if (ap.decision === "timeout") {
           return errText(
             `No answer to the approval prompt (code ${ap.code}). Ask the user to check their screen, then retry.`,
+          );
+        }
+      }
+
+      // Schema validation runs AFTER approval: `.env.schema` is repository-writable,
+      // so testing its @pattern / @type rules before approval let an agent binary-search
+      // secret characters through schema rejections without ever triggering approval.
+      const runSchema = loadSchema(ctx.root);
+      // Only the user's floor can grant an unmask; see unsensitiveForOutput.
+      const redactOmit = runSchema ? unsensitiveForOutput(runSchema.rules, ctx.policy.unmaskKeys).omit : [];
+      if (runSchema) {
+        const problems = validate(secrets, runSchema.rules, Object.keys(secrets));
+        if (problems.length) {
+          audit(ctx.hushDir, { actor: "mcp", action: "schema.reject", on: "run", count: problems.length });
+          return errText(
+            `.env.schema rejected ${problems.length} value(s), so nothing was run:\n` +
+              describeProblems(problems).map((l) => `  ${l}`).join("\n"),
           );
         }
       }
@@ -642,6 +662,10 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
         return errText(
           `Don't know which variables "${service ?? "that"}" needs. Pass key explicitly, e.g. key: "MYAPI_TOKEN".`,
         );
+      }
+      const deniedVar = vars.find((v) => ctx.policy.denyKeys.includes(v));
+      if (deniedVar) {
+        return errText(`Policy forbids agent access to "${deniedVar}".`);
       }
 
       let target: { vault: Vault; save: () => void; label: string };

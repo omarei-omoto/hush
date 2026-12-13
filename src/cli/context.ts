@@ -8,7 +8,7 @@ import { join, basename, dirname } from "node:path";
 import { Vault, locateProject, slugifyEnv, assertScopeName, assertProjectHushDir } from "../vault.ts";
 import { loadIdentity, createIdentity, hushHome } from "../identity.ts";
 import { scanRepo } from "../scan.ts";
-import { loadPolicy, DEFAULT_POLICY, type Policy } from "../mcp.ts";
+import { loadPolicy, DEFAULT_POLICY, hasUserRealFloor, type Policy } from "../mcp.ts";
 import { ensureFloor } from "../policy.ts";
 import { usedSets, librarySets, loadLinks, saveLinks, openGlobal, ensureProjectVault, writeProjectDotfiles, suggestSets, linkNameFor, placeOf, allowedAt } from "../library.ts";
 import { checkAndRecord, describeRollback } from "../integrity.ts";
@@ -133,7 +133,7 @@ export function ctxLoose(a: Args): LooseCtx {
  */
 export function policyFor(hushDir: string): Policy | null {
   const hasRepoPolicy = existsSync(join(hushDir, "policy.json"));
-  const hasFloor = existsSync(join(hushHome(), "policy.json"));
+  const hasFloor = existsSync(join(hushHome(), "policy.json")) || hasUserRealFloor();
   return hasRepoPolicy || hasFloor ? loadPolicy(hushDir) : null;
 }
 
@@ -391,10 +391,10 @@ export function ensureFloorSaying(): void {
  */
 export function describePolicyEffect(): void {
   info(dim("  every hush run here now asks first, yours too. Your agent's tools also cannot"));
-  info(dim("  run node, python, bash and the like. Undo: rm .hush/policy.json"));
+  info(dim("  run node, python, bash and the like. Undo: hush secure approval --off"));
   if (!approvalPromptAvailable()) {
     warn("this machine has no way to show an approval prompt (no desktop dialog or fingerprint");
-    warn("reader), so every hush run here will be refused until .hush/policy.json is removed.");
+    warn("reader), so every hush run here will be refused until approvals are turned off (hush secure approval --off).");
   }
 }
 

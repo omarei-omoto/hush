@@ -5,7 +5,7 @@
  * manifest: read the source, read the example files, take the union.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, extname } from "node:path";
+import { basename, join, extname } from "node:path";
 
 const SKIP_DIRS = new Set([
   "node_modules", ".git", "dist", "build", "out", ".next", ".nuxt", ".svelte-kit",
@@ -193,7 +193,7 @@ export function scanTree(root: string, limits: ScanLimits = SCAN_LIMITS): ScanRe
       break;
     }
     const rel = file.startsWith(root) ? file.slice(root.length + 1) : file;
-    const base = rel.split("/").pop()!;
+    const base = basename(rel);
     let text: string;
     try {
       text = readFileSync(file, "utf8");

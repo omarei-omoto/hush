@@ -2,7 +2,7 @@
  * What hush asks Tailscale, when it is running on this machine. Read-only, and
  * only to print better instructions: hush never changes a Tailscale setting.
  */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { onPath } from "./which.ts";
@@ -109,9 +109,11 @@ export function parseWhois(json: string): TailnetCaller | null {
 export async function whois(addr: string): Promise<TailnetCaller | null> {
   // Linux, where a broker usually runs: ask the daemon over its socket, in
   // milliseconds, rather than starting the CLI (a second or more) per call.
+  // Distinguish HTTP 404 (definitively not a peer — do NOT spawn slow CLI) from
+  // a socket error (daemon unreachable / fallback to CLI).
   if (process.platform === "linux" && existsSync(LINUX_SOCKET)) {
-    const fast = await whoisLocalApi(addr, LINUX_SOCKET);
-    if (fast) return fast;
+    const fast = await whoisLocalApiStatus(addr, LINUX_SOCKET);
+    if (fast.answered) return fast.caller;
   }
   return whoisCli(addr);
 }
@@ -119,11 +121,11 @@ export async function whois(addr: string): Promise<TailnetCaller | null> {
 /** Where tailscaled listens for its LocalAPI on Linux. */
 export const LINUX_SOCKET = "/var/run/tailscale/tailscaled.sock";
 
-/**
- * whois through the LocalAPI on a unix socket. The same answer the CLI
- * prints; null on any failure, so the caller can fall back to the CLI.
- */
-export function whoisLocalApi(addr: string, socketPath: string, timeoutMs = 3000): Promise<TailnetCaller | null> {
+function whoisLocalApiStatus(
+  addr: string,
+  socketPath: string,
+  timeoutMs = 3000,
+): Promise<{ answered: boolean; caller: TailnetCaller | null }> {
   return import("node:http").then(
     ({ request }) =>
       new Promise((resolve) => {
@@ -141,14 +143,26 @@ export function whoisLocalApi(addr: string, socketPath: string, timeoutMs = 3000
             res.on("data", (c) => {
               if (body.length < 1 << 20) body += c;
             });
-            res.on("end", () => resolve(res.statusCode === 200 ? parseWhois(body) : null));
+            res.on("end", () => {
+              if (res.statusCode === 200) resolve({ answered: true, caller: parseWhois(body) });
+              else if (res.statusCode === 404) resolve({ answered: true, caller: null });
+              else resolve({ answered: false, caller: null });
+            });
           },
         );
         req.on("timeout", () => req.destroy());
-        req.on("error", () => resolve(null));
+        req.on("error", () => resolve({ answered: false, caller: null }));
         req.end();
       }),
   );
+}
+
+/**
+ * whois through the LocalAPI on a unix socket. The same answer the CLI
+ * prints; null on any failure, so the caller can fall back to the CLI.
+ */
+export function whoisLocalApi(addr: string, socketPath: string, timeoutMs = 3000): Promise<TailnetCaller | null> {
+  return whoisLocalApiStatus(addr, socketPath, timeoutMs).then((r) => r.caller);
 }
 
 function whoisCli(addr: string): Promise<TailnetCaller | null> {
@@ -204,11 +218,16 @@ export function parseSelfIPv4(json: string): string | null {
  * can go unnoticed; approvals still apply to every request in that time.
  */
 export function cachedWhois(lookup: (addr: string) => Promise<TailnetCaller | null> = whois, ttlMs = 60_000) {
+  const MAX_CACHE = 4096;
   const memo = new Map<string, { at: number; who: TailnetCaller | null }>();
   return async (addr: string): Promise<TailnetCaller | null> => {
     const hit = memo.get(addr);
     if (hit && Date.now() - hit.at < (hit.who ? ttlMs : 5_000)) return hit.who;
     const who = await lookup(addr);
+    if (memo.size >= MAX_CACHE) {
+      const oldest = memo.keys().next().value;
+      if (oldest !== undefined) memo.delete(oldest);
+    }
     memo.set(addr, { at: Date.now(), who });
     return who;
   };
@@ -258,4 +277,31 @@ export function tailnetCert(dnsName: string, dir: string): { cert: string; key: 
     const err = e as { stderr?: string; message: string };
     return { error: (err.stderr || err.message).trim().split("\n")[0] };
   }
+}
+
+/** Asynchronous variant of `tailnetCert` for background daily renewal. */
+export function tailnetCertAsync(dnsName: string, dir: string): Promise<{ cert: string; key: string } | { error: string }> {
+  const cli = tailscaleCli();
+  if (!cli) return Promise.resolve({ error: "Tailscale is not installed" });
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch (e) {
+    return Promise.resolve({ error: (e as Error).message });
+  }
+  const certFile = join(dir, `${dnsName}.crt`);
+  const keyFile = join(dir, `${dnsName}.key`);
+  return new Promise((resolve) => {
+    execFile(cli, ["cert", "--cert-file", certFile, "--key-file", keyFile, dnsName], { encoding: "utf8", timeout: 90_000 }, (err, _out, stderr) => {
+      if (err) {
+        resolve({ error: (stderr || err.message).trim().split("\n")[0] });
+        return;
+      }
+      try {
+        chmodSync(keyFile, 0o600);
+        resolve({ cert: readFileSync(certFile, "utf8"), key: readFileSync(keyFile, "utf8") });
+      } catch (e) {
+        resolve({ error: (e as Error).message });
+      }
+    });
+  });
 }

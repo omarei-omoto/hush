@@ -90,9 +90,17 @@ export function checkScopes(policy: Policy, scopes: string[]): void {
   }
 }
 
+/** Base executable name across POSIX and Windows path separators. */
+const basenameOf = (command: string): string => command.split(/[/\\]/).pop() ?? command;
+/** Normalized executable stem for case-insensitive and Windows extension matching. */
+const normCmd = (command: string): string =>
+  basenameOf(command).toLowerCase().replace(/\.(?:exe|cmd|bat|com|ps1)$/i, "");
+const hasPathSep = (command: string): boolean => /[/\\]/.test(command);
+
 export function checkCommand(policy: Policy, command: string): void {
-  const base = command.split("/").pop() ?? command;
-  if (policy.denyCommands.includes(base)) {
+  const base = basenameOf(command);
+  const norm = normCmd(command);
+  if (policy.denyCommands.some((d) => normCmd(d) === norm)) {
     throw new ValidationError(
       `Refused: "${base}" can read the whole injected environment and write it somewhere ` +
         `redaction cannot see, so it is denied by default. Put the work in a script and run ` +
@@ -100,10 +108,15 @@ export function checkCommand(policy: Policy, command: string): void {
         `.hush/policy.json if they accept the risk.`,
     );
   }
-  if (policy.allowCommands.length && !policy.allowCommands.includes(base)) {
-    throw new ValidationError(
-      `Refused: "${base}" is not in policy.allowCommands (${policy.allowCommands.join(", ")}).`,
+  if (policy.allowCommands.length) {
+    const ok = policy.allowCommands.some((entry) =>
+      hasPathSep(entry) ? command === entry : !hasPathSep(command) && normCmd(entry) === norm,
     );
+    if (!ok) {
+      throw new ValidationError(
+        `Refused: "${hasPathSep(command) ? command : base}" is not in policy.allowCommands (${policy.allowCommands.join(", ")}).`,
+      );
+    }
   }
 }
 
@@ -173,29 +186,26 @@ export function requestCoverageLine(policy: Policy, host: string, layers: string
   return `${ttlLabel(policy.approvalTtlSeconds)} covers:  ${what} with ${sets}`;
 }
 
-/** Same rule checkCommand() uses: the part after the last "/", not the whole invocation. */
-const basenameOf = (command: string): string => command.split("/").pop() ?? command;
-
 /**
  * The grant key an "Allow 15 min" approval is cached under.
  *
- * Before this, both surfaces scoped a run grant to the sets alone
- * (`run:<sets>`), so approving one command for 15 minutes silently approved
- * every other allowed command too, for as long as the grant lasted — a user
- * who clicked "Allow 15 min" for `./deploy.sh` had no way to know that also
- * covered `curl` for the next 15 minutes. Naming the command in the scope
- * closes that: a grant now matches only the same basename with the same sets,
- * unless a policy opts back into the wider shape with `approvalScope: "sets"`.
+ * Naming the exact command prevents approving one command from silently
+ * covering another, and keeping path-qualified commands (`./npm`, `/tmp/npm`)
+ * distinct from bare `npm` stops an attacker from planting a local `./npm`
+ * script that rides on an earlier `npm` grant. Optional `stdinKey` is bound too
+ * so approving a command without stdin never covers piping a secret to stdin.
  */
-export function runScope(policy: Policy, command: string, layers: string[]): string {
-  // Same reasoning as requestScope(): a command basename may itself contain
-  // ":" and a library layer always does, so `run:${basename}:${sets}` let
-  // ("npm", ["global:work-fal"]) and ("./npm:global", ["work-fal"]) share one
-  // key, and an "Allow 15 min" grant approved for the first pair answered the
-  // second with no dialog.
+export function runScope(
+  policy: Policy,
+  command: string,
+  layers: string[],
+  extra?: { stdinKey?: string },
+): string {
+  const cmdKey = hasPathSep(command) ? command : basenameOf(command);
+  const tail = extra?.stdinKey ? [{ stdin: extra.stdinKey }] : [];
   return policy.approvalScope === "sets"
-    ? JSON.stringify(["run", layers])
-    : JSON.stringify(["run", basenameOf(command), layers]);
+    ? JSON.stringify(["run", layers, ...tail])
+    : JSON.stringify(["run", cmdKey, layers, ...tail]);
 }
 
 /**
@@ -205,7 +215,7 @@ export function runScope(policy: Policy, command: string, layers: string[]): str
  */
 export function approvalCoverageLine(policy: Policy, command: string, layers: string[]): string {
   const sets = layers.join(", ") || "(none)";
-  const what = policy.approvalScope === "sets" ? "any command" : basenameOf(command);
+  const what = policy.approvalScope === "sets" ? "any command" : hasPathSep(command) ? command : basenameOf(command);
   return `${ttlLabel(policy.approvalTtlSeconds)} covers:  ${what} with ${sets}`;
 }
 
@@ -240,20 +250,19 @@ const SCOPE_RANK: Record<Policy["approvalScope"], number> = { sets: 0, command: 
  * for why that one field is deliberately not "empty floor means no opinion".
  */
 export function mergePolicies(base: Policy, floor: FloorFile, repo: Partial<Policy>, here?: string): Policy {
+  const nonNegNum = (x: unknown): number | undefined =>
+    typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : undefined;
+
   // "Narrow, not widen" fields: allowCommands/allowEnvs have always treated an
   // empty list as "no restriction", so a floor that does not set one leaves
   // the repo's own choice untouched — exactly today's behaviour.
   const narrow = (field: "allowCommands" | "allowEnvs" | "allowHosts"): string[] => {
-    const floorList = floor[field];
-    const repoList = repo[field];
+    const floorList = stringList(floor[field]);
+    const repoList = stringList(repo[field]);
     // An absent or empty floor is "no opinion": the repo's own list applies
     // untouched, exactly the two-way merge this replaces.
     if (!floorList?.length) return repoList ?? base[field];
-    // Repo silence must inherit the floor, not the built-in empty list. The
-    // old `repo[field] ?? base[field]` fell back to `[]`, and an empty list
-    // means "no restriction" at every consumer, so a repo that said nothing
-    // widened the floor to nothing — the exact inversion the floor exists to
-    // prevent, and the shape hush's own setup writes.
+    // Repo silence must inherit the floor, not the built-in empty list.
     if (!repoList?.length) return floorList;
     const overlap = intersect(floorList, repoList);
     // An empty overlap cannot be represented — `[]` reads as "no restriction"
@@ -262,25 +271,22 @@ export function mergePolicies(base: Policy, floor: FloorFile, repo: Partial<Poli
     return overlap.length ? overlap : floorList;
   };
 
-  const denyCommandsUnion = union(base.denyCommands, floor.denyCommands, repo.denyCommands);
+  const denyCommandsUnion = union(base.denyCommands, stringList(floor.denyCommands), stringList(repo.denyCommands));
   // Unlike allowCommands/allowEnvs, an empty (or absent) unsafeAllowCommands
   // has always meant "nothing exempted" — the safe, default state — so there
   // is no passthrough exception here: an entry only survives when BOTH the
-  // floor and the repo name it. That is the whole point of the floor —
-  // without it, a repo file alone could reopen any command in denyCommands by
-  // itself, which is exactly the hole this feature closes.
-  const unsafeAllowCommands = intersect(floor.unsafeAllowCommands ?? [], repo.unsafeAllowCommands ?? []);
+  // floor and the repo name it.
+  const unsafeAllowCommands = intersect(stringList(floor.unsafeAllowCommands) ?? [], stringList(repo.unsafeAllowCommands) ?? []);
   const denyCommands = denyCommandsUnion.filter((c) => !unsafeAllowCommands.includes(c));
 
   // Numeric ceilings: the floor caps how large the value may be, defaulting to
   // "no cap" when unset so an absent floor changes nothing.
-  const ceiling = (field: "maxRunMs" | "approvalTtlSeconds"): number =>
-    Math.min(repo[field] ?? base[field], floor[field] ?? Infinity);
+  const ceiling = (field: "maxRunMs" | "approvalTtlSeconds", maxCap = Infinity): number =>
+    Math.min(maxCap, nonNegNum(repo[field]) ?? base[field], nonNegNum(floor[field]) ?? Infinity);
 
   // The safety settings take their floor from the defaults when the floor file
   // is silent: a repository can ask for more (a fingerprint, a narrower grant)
-  // and never for less. An empty floor used to contribute the weakest value of
-  // each, so a committed `"biometry": "off"` went through unopposed.
+  // and never for less.
   const biometryFloor = floor.biometry && floor.biometry in BIOMETRY_RANK ? floor.biometry : base.biometry;
   const biometryRepo = repo.biometry && repo.biometry in BIOMETRY_RANK ? repo.biometry : biometryFloor;
   const biometry = BIOMETRY_RANK[biometryFloor] > BIOMETRY_RANK[biometryRepo] ? biometryFloor : biometryRepo;
@@ -295,16 +301,14 @@ export function mergePolicies(base: Policy, floor: FloorFile, repo: Partial<Poli
     denyCommands,
     unsafeAllowCommands,
     allowEnvs: narrow("allowEnvs"),
-    denyKeys: union(base.denyKeys, floor.denyKeys, repo.denyKeys),
+    denyKeys: union(base.denyKeys, stringList(floor.denyKeys), stringList(repo.denyKeys)),
     maxRunMs: ceiling("maxRunMs"),
     // What this machine requires (its choice for this project, else its
-    // floor, else the defaults), plus anything the repository adds. A
-    // repository can add an approval and never remove one: `[]` in a
-    // committed policy.json used to switch every prompt off.
+    // floor, else the defaults), plus anything the repository adds.
     requireApproval: union(approvalsFloor(base, floor, here), stringList(repo.requireApproval)),
-    approvalTtlSeconds: ceiling("approvalTtlSeconds"),
+    approvalTtlSeconds: ceiling("approvalTtlSeconds", 86_400),
     // A longer wait is not a weakening, so the repo's own choice always wins.
-    approvalTimeoutSeconds: repo.approvalTimeoutSeconds ?? floor.approvalTimeoutSeconds ?? base.approvalTimeoutSeconds,
+    approvalTimeoutSeconds: nonNegNum(repo.approvalTimeoutSeconds) ?? nonNegNum(floor.approvalTimeoutSeconds) ?? base.approvalTimeoutSeconds,
     biometry,
     approvalScope,
     // A reminder, so the stricter of the two wins per set: a floor can ask to
@@ -313,7 +317,7 @@ export function mergePolicies(base: Policy, floor: FloorFile, repo: Partial<Poli
     // The unmask list is the user's own decision, so only the floor can set
     // it: a repository must not be able to talk hush out of masking a value
     // it can write a file about. See unsensitiveForOutput() in schema.ts.
-    unmaskKeys: floor.unmaskKeys ?? [],
+    unmaskKeys: stringList(floor.unmaskKeys) ?? [],
   };
 }
 

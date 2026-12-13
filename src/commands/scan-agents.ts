@@ -8,7 +8,7 @@
  * back, and only then rewrites the server entry to start through `hush run`.
  * A file that changed in between is left alone.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { type Args, bool, parseArgs } from "../cli/args.ts";
 import { ctxLoose } from "../cli/context.ts";
@@ -41,9 +41,12 @@ const tilde = (p: string): string => {
   return p === h || p.startsWith(h + "/") ? "~" + p.slice(h.length) : p;
 };
 
+const MAX_AGENT_CONFIG_BYTES = 2 * 1024 * 1024;
 function readIf(path: string): string | null {
   try {
-    return existsSync(path) && statSync(path).isFile() ? readFileSync(path, "utf8") : null;
+    const st = lstatSync(path, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_AGENT_CONFIG_BYTES) return null;
+    return readFileSync(path, "utf8");
   } catch {
     return null;
   }
@@ -62,9 +65,16 @@ function rewritable(file: AgentConfigFile, text: string): boolean {
 
 function scanAll(root: string): Scanned[] {
   const results: Scanned[] = [];
+  const seenReal = new Set<string>();
   for (const file of agentConfigFiles(root, process.env)) {
     const text = readIf(file.path);
     if (text === null) continue;
+    let real = file.path;
+    try {
+      real = realpathSync(file.path);
+    } catch { /* keep literal path */ }
+    if (seenReal.has(real)) continue;
+    seenReal.add(real);
     const { findings, unreadable } = findSecrets(text, file.format);
     let plans: WrapPlan[] = [];
     if (findings.length && rewritable(file, text)) {
@@ -279,7 +289,9 @@ async function fix(a: Args, loose: ReturnType<typeof ctxLoose>, scanned: Scanned
     const doc = JSON.parse(now);
     let changed = 0;
     for (const p of s.plans) {
-      const runArgs = ["run", "--vault", library, "--quiet", "--use", setOf.get(p)!, "--"];
+      // --only-sets ensures a wrapped MCP server gets ONLY its own set, never
+      // the library's implicit `default` set.
+      const runArgs = ["run", "--vault", library, "--quiet", "--only-sets", "--use", setOf.get(p)!, "--"];
       const launch = s.file.scope === "user" ? absoluteSelfCommand(runArgs) : selfCommand(runArgs);
       const r = applyWrap(doc, p, launch);
       if (r.ok) {

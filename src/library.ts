@@ -446,6 +446,7 @@ export function composeSets(
   id: Opener,
   hushDir: string | null,
   extra: string[] = [],
+  opts: { onlyExtra?: boolean } = {},
 ): Composed {
   const secrets: Record<string, string> = {};
   const layers: string[] = [];
@@ -503,8 +504,10 @@ export function composeSets(
     return false;
   };
   // Position is precedence: a name the project already uses, named again in
-  // `extra`, moves to the end so it wins for this run.
-  const names = lastMentionWins([...usedSets(hushDir), ...extra]);
+  // `extra`, moves to the end so it wins for this run. When `onlyExtra` is
+  // set (`hush run --only-sets`), skip the project's implicit "default" and
+  // linked sets so a wrapped tool or MCP server sees strictly the sets named.
+  const names = lastMentionWins(opts.onlyExtra ? [...extra] : [...usedSets(hushDir), ...extra]);
 
   // If a cloned repo's committed `.hush/link.json` points straight at this
   // machine's global library vault, its sets are still personal library sets

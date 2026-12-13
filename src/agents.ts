@@ -401,7 +401,28 @@ export function stripJsonc(text: string): string {
       i++;
     }
   }
-  return out.replace(/,(\s*[}\]])/g, "$1");
+  // Strip trailing commas outside string literals so `"a, ]"` is kept verbatim.
+  let clean = "";
+  let inString = false;
+  for (let k = 0; k < out.length; k++) {
+    const ch = out[k];
+    if (inString) {
+      clean += ch;
+      if (ch === "\\") clean += out[++k] ?? "";
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+      clean += ch;
+    } else if (ch === ",") {
+      let j = k + 1;
+      while (j < out.length && /\s/.test(out[j])) j++;
+      if (out[j] === "}" || out[j] === "]") continue;
+      clean += ch;
+    } else {
+      clean += ch;
+    }
+  }
+  return clean;
 }
 
 /**

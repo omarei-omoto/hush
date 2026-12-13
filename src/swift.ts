@@ -18,7 +18,7 @@
  *     made, compiled there, and the directory is removed when the process ends.
  */
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -36,12 +36,19 @@ export function trustedSwiftc(): string | null {
   }
 }
 
+/** Only accept a standard system temp directory so a caller cannot steer builds via TMPDIR. */
+function safeTmpBase(): string {
+  const t = tmpdir();
+  if (t === "/tmp" || t === "/private/tmp" || t.startsWith("/var/folders/") || t.startsWith("/private/var/folders/")) return t;
+  return "/tmp";
+}
+
 /** The environment swiftc runs in: nothing the caller could use to redirect it. */
 export function compilerEnv(): NodeJS.ProcessEnv {
   return {
     PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
     ...(process.env.HOME ? { HOME: process.env.HOME } : {}),
-    ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+    TMPDIR: safeTmpBase(),
   };
 }
 
@@ -69,14 +76,14 @@ export function buildSwiftHelper(name: string, source: string): { ok: boolean; p
     return { ok: false, reason: "swiftc not found at /usr/bin — install Xcode Command Line Tools (xcode-select --install)" };
   }
   try {
-    const dir = mkdtempSync(join(tmpdir(), `hush-${name}-`));
+    const dir = mkdtempSync(join(safeTmpBase(), `hush-${name}-`));
     chmodSync(dir, 0o700);
-    const src = join(dir, `${name}.swift`);
     const bin = join(dir, name);
-    writeFileSync(src, source, { mode: 0o600 });
+    // Feed Swift source on stdin (`-`) so no writable .swift file ever sits on
+    // disk between write and compile, closing the compile-time TOCTOU window.
     // -Onone: a helper makes a handful of system calls; optimisation buys
     // nothing and costs compile time on someone's approval.
-    execFileSync(swiftc, ["-Onone", src, "-o", bin], { stdio: "pipe", env: compilerEnv() });
+    execFileSync(swiftc, ["-Onone", "-", "-o", bin], { input: source, stdio: ["pipe", "pipe", "pipe"], env: compilerEnv() });
     chmodSync(bin, 0o500);
     if (!statSync(bin).isFile()) throw new Error("swiftc did not produce a binary");
     process.once("exit", () => {

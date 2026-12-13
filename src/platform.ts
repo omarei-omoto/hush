@@ -75,7 +75,8 @@ export function fileManagerCommand(
   platform: string = process.platform,
   exists: (p: string) => boolean = isFile,
 ): { cmd: string; args: string[] } | null {
-  if (platform === "darwin") return exists("/usr/bin/open") ? { cmd: "/usr/bin/open", args: [folder] } : null;
+  // `-R` reveals the folder in Finder without ever launching a macOS bundle (.app, .workflow, …).
+  if (platform === "darwin") return exists("/usr/bin/open") ? { cmd: "/usr/bin/open", args: ["-R", folder] } : null;
   if (platform === "win32") {
     const explorer = win32.join(windowsRoot(), "explorer.exe");
     return exists(explorer) ? { cmd: explorer, args: [folder] } : null;
@@ -86,16 +87,68 @@ export function fileManagerCommand(
 }
 
 /**
+ * Minimal allowlisted environment for OS-owned helpers and dialog binaries so
+ * caller-controlled loader/runtime variables (DYLD_*, LD_*, GTK_MODULES,
+ * QT_PLUGIN_PATH, COR_PROFILER*, PSModulePath) can never inject code into
+ * a trust-boundary helper.
+ */
+export function scrubbedSystemEnv(
+  kind: "macos-helper" | "dialog-posix" | "windows-ps",
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const pick = (keys: readonly string[], base: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { ...base };
+    for (const k of keys) if (source[k] !== undefined) env[k] = source[k];
+    return env;
+  };
+  if (kind === "macos-helper") {
+    return pick(["HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE"], { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" });
+  }
+  if (kind === "windows-ps") {
+    const root = windowsRoot(source);
+    return pick(["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERNAME", "USERDOMAIN", "PATHEXT"], {
+      SystemRoot: root,
+      WINDIR: root,
+      PATH: `${root}\\System32;${root};${root}\\System32\\WindowsPowerShell\\v1.0`,
+    });
+  }
+  // POSIX desktop dialogs (osascript, zenity, kdialog): keep only display/session vars.
+  return pick(
+    ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "XDG_CURRENT_DESKTOP"],
+    { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+  );
+}
+
+/**
  * Make a file readable by its owner only. A no-op off Windows, where the 0600
  * mode it was created with already does this.
  */
 export function restrictToOwner(path: string, platform: string = process.platform): boolean {
   if (!isWindows(platform)) return true;
   const icacls = system32("icacls.exe");
-  const user = process.env.USERNAME;
-  if (!icacls || !user) return false;
-  const domain = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${user}` : user;
-  const r = spawnSync(icacls, [path, "/inheritance:r", "/grant:r", `${domain}:F`], { stdio: "ignore", windowsHide: true });
+  if (!icacls) return false;
+  // Resolve the real account/SID from whoami.exe rather than trusting env USERNAME/USERDOMAIN.
+  let principal: string | null = null;
+  const whoami = system32("whoami.exe");
+  if (whoami) {
+    const w = spawnSync(whoami, ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      windowsHide: true,
+      env: scrubbedSystemEnv("windows-ps"),
+    });
+    const m = w.status === 0 ? w.stdout.match(/","(S-[0-9-]+)"/) : null;
+    if (m) principal = `*${m[1]}`;
+  }
+  if (!principal) {
+    const user = process.env.USERNAME;
+    if (!user || /[\r\n\0]/.test(user)) return false;
+    principal = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${user}` : user;
+  }
+  const r = spawnSync(icacls, [path, "/inheritance:r", "/grant:r", `${principal}:F`], {
+    stdio: "ignore",
+    windowsHide: true,
+    env: scrubbedSystemEnv("windows-ps"),
+  });
   return r.status === 0;
 }
 
@@ -126,13 +179,16 @@ export function openNoFollow(path: string, how: "write" | "append", mode = 0o600
 
 const META = /([()\][%!^"`<>&|;, *?])/g;
 
-/** Escape one argument for a cmd.exe command line (cross-spawn's rules). */
+/** Escape one argument for a cmd.exe command line (cross-spawn's rules, linear regexes). */
 export function escapeCmdArgument(arg: string, doubleEscapeMetaChars: boolean): string {
   let a = String(arg);
-  // Backslashes before a quote are doubled, and the quote is escaped.
-  a = a.replace(/(?=(\\+?)?)\1"/g, '$1$1\\"');
+  if (/[\r\n\0]/.test(a)) {
+    throw new Error("Refused: a Windows batch command argument cannot contain line breaks or NUL bytes.");
+  }
+  // Backslashes before a quote are doubled, and the quote is escaped (linear time).
+  a = a.replace(/(\\*)"/g, '$1$1\\"');
   // Trailing backslashes are doubled so they do not escape the closing quote.
-  a = a.replace(/(?=(\\+?)?)\1$/, "$1$1");
+  a = a.replace(/(\\+)$/, "$1$1");
   a = `"${a}"`;
   a = a.replace(META, "^$1");
   // A batch file parses its arguments a second time.
@@ -140,12 +196,17 @@ export function escapeCmdArgument(arg: string, doubleEscapeMetaChars: boolean): 
   return a;
 }
 
-export const escapeCmdCommand = (cmd: string): string => cmd.replace(META, "^$1");
+export const escapeCmdCommand = (cmd: string): string => {
+  if (/[\r\n\0]/.test(cmd)) {
+    throw new Error("Refused: a Windows batch command cannot contain line breaks or NUL bytes.");
+  }
+  return cmd.replace(META, "^$1");
+};
 
 /**
  * How to spawn `command args…` so that it works on this platform: unchanged,
- * except a Windows `.cmd`/`.bat`, which goes through cmd.exe with every argument
- * escaped — never `shell: true`, which would pass them through unescaped.
+ * except a Windows `.cmd`/`.bat`, which goes through System32's cmd.exe with
+ * every argument escaped — never `shell: true` and never caller-controlled ComSpec.
  */
 export function spawnPlan(
   command: string,
@@ -154,6 +215,6 @@ export function spawnPlan(
 ): { command: string; args: string[]; windowsVerbatimArguments?: boolean } {
   if (!isWindows(platform) || !/\.(cmd|bat)$/i.test(command)) return { command, args };
   const shellCommand = [escapeCmdCommand(command), ...args.map((x) => escapeCmdArgument(x, true))].join(" ");
-  const comspec = process.env.ComSpec || system32("cmd.exe") || "cmd.exe";
-  return { command: comspec, args: ["/d", "/s", "/c", `"${shellCommand}"`], windowsVerbatimArguments: true };
+  const cmdExe = system32("cmd.exe") ?? win32.join(windowsRoot(), "System32", "cmd.exe");
+  return { command: cmdExe, args: ["/d", "/s", "/c", `"${shellCommand}"`], windowsVerbatimArguments: true };
 }

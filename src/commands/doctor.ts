@@ -82,7 +82,7 @@ export function doctorReport(cwd: string = process.cwd()): DoctorReport {
     check("recipient", vault.canRead(id), "you are a recipient", vault.canRead(id) ? `as "${vault.memberName(id)}"` : "ask an admin to `hush team add` you");
     check("members", true, "members", String(vault.members().length));
     if (vault.canRead(id)) {
-      const pending = pendingChanges(vault.trustView(vault.dekForReview(id)));
+      const pending = pendingChanges(vault.reviewView(id));
       const bad = hasProblems(pending);
       check(
         "vault-accepted",
@@ -227,7 +227,7 @@ export function doctorReport(cwd: string = process.cwd()): DoctorReport {
   }
 
   // Loose .env files are the thing hush exists to remove.
-  const stray = [".env", ".env.local", ".env.production"].filter((f) => existsSync(join(root, f)));
+  const stray = [".env", ".env.local", ".env.production", ".env.development", ".env.dev"].filter((f) => existsSync(join(root, f)));
   check("plaintext-env", stray.length === 0, "no plaintext .env in repo", stray.length ? `found ${stray.join(", ")}` : "");
 
   // Freshness, and where this machine sits on the ladder.
@@ -241,6 +241,8 @@ export function doctorReport(cwd: string = process.cwd()): DoctorReport {
 
 export async function cmdDoctor(a: Args): Promise<void> {
   const report = doctorReport();
+  const failed = report.checks.some((c) => !c.ok);
+  if (bool(a, "strict") && failed) process.exitCode = 1;
   if (bool(a, "json")) return out(JSON.stringify(report, null, 2));
 
   info(bold(`hush ${report.version}`));

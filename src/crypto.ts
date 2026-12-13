@@ -71,10 +71,34 @@ export const SCHEME_V2 = "hush/v2";
  */
 export const SCHEME_V3 = "hush/v3";
 
+const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const B64U_RE = /^[A-Za-z0-9_-]+$/;
+
 const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
-const ub64 = (s: string) => Buffer.from(s, "base64");
+const ub64 = (s: string, label = "base64"): Buffer => {
+  if (typeof s !== "string" || !s.length || s.length % 4 !== 0 || !B64_RE.test(s)) {
+    throw new ValidationError(`malformed ${label}`);
+  }
+  return Buffer.from(s, "base64");
+};
 const b64u = (b: Uint8Array) => Buffer.from(b).toString("base64url");
-const ub64u = (s: string) => Buffer.from(s, "base64url");
+const ub64u = (s: string, label = "base64url"): Buffer => {
+  if (typeof s !== "string") throw new ValidationError(`malformed ${label}`);
+  if (s.length === 0) return Buffer.alloc(0);
+  if (!B64U_RE.test(s)) throw new ValidationError(`malformed ${label}`);
+  const buf = Buffer.from(s, "base64url");
+  if (buf.toString("base64url") !== s) throw new ValidationError(`non-canonical ${label}`);
+  return buf;
+};
+
+/** Enforce standard 96-bit IV and 128-bit GCM auth tag lengths (NIST SP 800-38D). */
+function checkedIvTag(ivStr: string, tagStr: string): { iv: Buffer; tag: Buffer } {
+  const iv = ub64(ivStr, "iv");
+  const tag = ub64(tagStr, "auth tag");
+  if (iv.length !== 12) throw new ValidationError("invalid AES-GCM IV length");
+  if (tag.length !== 16) throw new ValidationError("invalid AES-GCM auth tag length");
+  return { iv, tag };
+}
 
 /** AES-256-GCM ciphertext. */
 export interface Sealed {
@@ -134,7 +158,7 @@ export const encodePub = (pub: Buffer): string => PK_PREFIX + b64u(pub);
 export function decodePub(s: string): Buffer {
   const t = s.trim();
   if (!t.startsWith(PK_PREFIX)) throw new ValidationError(`not a hush public key: ${t.slice(0, 16)}…`);
-  const raw = ub64u(t.slice(PK_PREFIX.length));
+  const raw = ub64u(t.slice(PK_PREFIX.length), "public key");
   if (raw.length !== 32) throw new ValidationError("public key must be 32 bytes");
   return raw;
 }
@@ -146,7 +170,7 @@ export const encodeSecret = (id: Identity): string =>
 export function decodeSecret(s: string): Identity {
   const t = s.trim();
   if (!t.startsWith(SK_PREFIX)) throw new ValidationError("not a hush secret key");
-  const raw = ub64u(t.slice(SK_PREFIX.length));
+  const raw = ub64u(t.slice(SK_PREFIX.length), "secret key");
   if (raw.length !== 64) throw new ValidationError("secret key must be 64 bytes");
   return { pub: raw.subarray(0, 32), priv: raw.subarray(32) };
 }
@@ -180,10 +204,12 @@ export function sealValue(dek: Buffer, env: string, key: string, plaintext: stri
  * value by value still opens.
  */
 export function openValue(dek: Buffer, env: string, key: string, s: Sealed, generation?: number): string {
-  const d = createDecipheriv("aes-256-gcm", dek, ub64(s.iv));
+  const { iv, tag } = checkedIvTag(s.iv, s.tag);
+  const ct = s.ct === "" ? Buffer.alloc(0) : ub64(s.ct, "ciphertext");
+  const d = createDecipheriv("aes-256-gcm", dek, iv, { authTagLength: 16 });
   d.setAAD(generation === undefined ? valueAadLegacy(env, key) : valueAadBound(env, key, generation));
-  d.setAuthTag(ub64(s.tag));
-  return Buffer.concat([d.update(ub64(s.ct)), d.final()]).toString("utf8");
+  d.setAuthTag(tag);
+  return Buffer.concat([d.update(ct), d.final()]).toString("utf8");
 }
 
 // --------------------------------------------------------------- DEK wrapping
@@ -212,17 +238,21 @@ export function wrapDek(dek: Buffer, recipientPub: Buffer): Wrap {
 }
 
 export function unwrapDek(w: Wrap, id: Identity): Buffer {
-  const ephPub = ub64(w.epk);
+  const ephPub = ub64(w.epk, "ephemeral key");
+  if (ephPub.length !== 32) throw new ValidationError("invalid ephemeral X25519 key length");
+  const { iv, tag } = checkedIvTag(w.iv, w.tag);
   const shared = diffieHellman({
     privateKey: privKeyObject(id),
     publicKey: pubKeyObject(ephPub),
   });
   const kek = deriveKek(shared, ephPub, id.pub);
 
-  const d = createDecipheriv("aes-256-gcm", kek, ub64(w.iv));
+  const d = createDecipheriv("aes-256-gcm", kek, iv, { authTagLength: 16 });
   d.setAAD(id.pub);
-  d.setAuthTag(ub64(w.tag));
-  return Buffer.concat([d.update(ub64(w.ct)), d.final()]);
+  d.setAuthTag(tag);
+  const dek = Buffer.concat([d.update(ub64(w.ct, "wrap ciphertext")), d.final()]);
+  if (dek.length !== 32) throw new ValidationError("invalid unwrapped data key length");
+  return dek;
 }
 
 export const newDek = (): Buffer => randomBytes(32);
@@ -284,7 +314,7 @@ export const encodeSpk = (spk: Buffer): string => SPK_PREFIX + b64u(spk);
 export function decodeSpk(s: string): Buffer {
   const t = s.trim();
   if (!t.startsWith(SPK_PREFIX)) throw new ValidationError(`not a hush signing key: ${t.slice(0, 16)}…`);
-  const raw = ub64u(t.slice(SPK_PREFIX.length));
+  const raw = ub64u(t.slice(SPK_PREFIX.length), "signing key");
   if (raw.length !== 32) throw new ValidationError("a signing key is 32 bytes");
   return raw;
 }
@@ -344,8 +374,14 @@ export const encodeSePub = (pub: Buffer): string => SE_PREFIX + b64u(pub);
 export function decodeSePub(s: string): Buffer {
   const t = s.trim();
   if (!t.startsWith(SE_PREFIX)) throw new ValidationError(`not a hush enclave key: ${t.slice(0, 16)}…`);
-  const raw = ub64u(t.slice(SE_PREFIX.length));
+  const raw = ub64u(t.slice(SE_PREFIX.length), "enclave key");
   if (raw.length !== 65 || raw[0] !== 0x04) throw new ValidationError("an enclave key is a 65-byte uncompressed P-256 point");
+  // Verify the point actually lies on P-256 so an off-curve key fails on load rather than mid-rotation.
+  try {
+    p256Public(raw);
+  } catch {
+    throw new ValidationError("enclave key is not a valid P-256 point");
+  }
   return raw;
 }
 
@@ -378,11 +414,16 @@ export function wrapDekP256(dek: Buffer, recipientPub: Buffer): SeWrap {
 
 /** Open an enclave wrap, given the shared secret the enclave agreed with `wrap.epk`. */
 export function unwrapDekP256(wrap: SeWrap, shared: Buffer, recipientPub: Buffer): Buffer {
-  const kek = deriveSeKek(shared, ub64(wrap.epk), recipientPub);
-  const d = createDecipheriv("aes-256-gcm", kek, ub64(wrap.iv));
+  const ephPub = ub64(wrap.epk, "ephemeral P-256 key");
+  if (ephPub.length !== 65 || ephPub[0] !== 0x04) throw new ValidationError("invalid ephemeral P-256 key");
+  const { iv, tag } = checkedIvTag(wrap.iv, wrap.tag);
+  const kek = deriveSeKek(shared, ephPub, recipientPub);
+  const d = createDecipheriv("aes-256-gcm", kek, iv, { authTagLength: 16 });
   d.setAAD(recipientPub);
-  d.setAuthTag(ub64(wrap.tag));
-  return Buffer.concat([d.update(ub64(wrap.ct)), d.final()]);
+  d.setAuthTag(tag);
+  const dek = Buffer.concat([d.update(ub64(wrap.ct, "enclave wrap ciphertext")), d.final()]);
+  if (dek.length !== 32) throw new ValidationError("invalid unwrapped data key length");
+  return dek;
 }
 
 export const seFingerprint = (pub: Buffer): string => createHash("sha256").update(pub).digest("hex").slice(0, 16);

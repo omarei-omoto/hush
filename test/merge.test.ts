@@ -128,6 +128,9 @@ function checkMerge(
   rotatesA: boolean,
   rotatesB: boolean,
 ): void {
+  // Real branches in git were written by save(), which signs any header change.
+  ours.signAs(owner);
+  theirs.signAs(owner);
   const r = mergeVaults(base.data, ours.data, theirs.data, owner);
 
   if (rotatesA && rotatesB) {
@@ -313,6 +316,7 @@ describe("F-1: refusals", () => {
     const ours = Vault.fromData("o", JSON.parse(JSON.stringify(base.data)));
     const theirs = Vault.fromData("t", JSON.parse(JSON.stringify(base.data)));
     theirs.rotate(owner);
+    theirs.signAs(owner);
     ours.set(owner, "default", "KEY_C", "ours-says");
     theirs.set(owner, "default", "KEY_C", "theirs-says");
     const r = mergeVaults(base.data, ours.data, theirs.data, owner);

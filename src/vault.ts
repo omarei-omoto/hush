@@ -19,7 +19,7 @@
 import { existsSync, readFileSync } from "node:fs";
 
 import { randomUUID } from "node:crypto";
-import { SCHEME_V2, newDek, wrapDek, encodePub, encodeSpk, decodeSpk, fingerprint, ValidationError, type Opener } from "./crypto.ts";
+import { SCHEME_V2, newDek, wrapDek, wrapDekP256, encodePub, encodeSePub, seFingerprint, encodeSpk, decodeSpk, fingerprint, ValidationError, type Opener } from "./crypto.ts";
 import { isAgeRecipient, ageFingerprint, wrapDekWithAge } from "./age.ts";
 import { signerFor } from "./identity.ts";
 import { setKeyCommit, vaultKeyCommit } from "./header.ts";
@@ -52,7 +52,7 @@ export class Vault extends VaultValues {
   static create(
     path: string,
     name: string,
-    owner: { name: string; pub?: Buffer; ageRecipient?: string; priv?: Buffer },
+    owner: { name: string; pub?: Buffer; sePub?: Buffer; ageRecipient?: string; priv?: Buffer },
   ): Vault {
     const dek = newDek();
     const now = new Date().toISOString();
@@ -61,7 +61,11 @@ export class Vault extends VaultValues {
     let wrap: DekWrap;
     let recipient: Recipient;
 
-    if (owner.ageRecipient && !owner.pub) {
+    if (owner.sePub && !owner.pub) {
+      fp = seFingerprint(owner.sePub);
+      wrap = wrapDekP256(dek, owner.sePub);
+      recipient = { name: owner.name, pk: encodeSePub(owner.sePub), role: "admin", addedAt: now, type: "se" };
+    } else if (owner.ageRecipient && !owner.pub) {
       const r = owner.ageRecipient.trim();
       fp = ageFingerprint(r);
       wrap = { age: wrapDekWithAge(dek, r) };
@@ -71,7 +75,7 @@ export class Vault extends VaultValues {
       wrap = wrapDek(dek, owner.pub);
       recipient = { name: owner.name, pk: encodePub(owner.pub), role: "admin", addedAt: now, type: "x25519" };
     } else {
-      throw new Error("A vault needs a founding member: pass either pub or ageRecipient.");
+      throw new Error("A vault needs a founding member: pass pub, sePub, or ageRecipient.");
     }
 
     const id = `vlt_${randomUUID().replace(/-/g, "").slice(0, 16)}`;

@@ -148,7 +148,7 @@ export function assess(vault: Vault | null, hushDir: string | null, projectRoot:
   const hardware = Boolean(agePath && identityPlugin(agePath)) || Boolean(loadEnclaveIdentity());
 
   const strayEnv = projectRoot
-    ? [".env", ".env.local", ".env.production"].filter((f) => existsSync(join(projectRoot, f)))
+    ? [".env", ".env.local", ".env.production", ".env.development", ".env.dev"].filter((f) => existsSync(join(projectRoot, f)))
     : [];
 
   const checks: Check[] = [
@@ -182,7 +182,7 @@ export function assess(vault: Vault | null, hushDir: string | null, projectRoot:
       gap: "your key is a loose file on disk",
       label: "your key is in the OS keychain, not a loose file",
       pass: Boolean(id && (isSecureStore(id.source) || hardware)),
-      command: "hush id --create --force",
+      command: "hush secure --keychain",
       why: "a file at ~/.hush/identity is copied by any backup or sync client",
     },
     {

@@ -35,11 +35,12 @@
  * stands. Same idea as an SSH host key — it cannot vouch for the first look, but
  * it makes every later substitution loud.
  */
-import { mkdirSync, readFileSync, writeFileSync, renameSync, realpathSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { dekCommit, SCHEME_V3 } from "./crypto.ts";
-import { safeText, withoutControls, type Vault, type TrustView } from "./vault.ts";
+import { safeText, withoutControls, writeFileAtomic, type Vault, type TrustView } from "./vault.ts";
 import { verifyHeader, setKeyCommit } from "./header.ts";
 
 /**
@@ -64,6 +65,8 @@ interface Seen {
   vaultId: string;
   /** High-water mark: the newest data-key generation ever seen. */
   generation: number;
+  /** High-water marks per restricted set key (for scoped/CI revocations). */
+  setGenerations?: Record<string, number>;
   /** Member names at the high-water mark, for "who reappeared" in a rollback. */
   members: string[];
   at: string;
@@ -79,8 +82,15 @@ interface Seen {
   signed?: boolean;
 }
 
-const seenPath = (vaultId: string): string =>
-  join(seenDir(), `${vaultId.replace(/[^A-Za-z0-9_-]/g, "_")}.json`);
+const seenPath = (vaultId: string): string => {
+  // Plain hush ids (`vlt_<hex>`) keep their direct filename; any id carrying
+  // `.` or `:` gets a short hash suffix so two distinct ids can never collapse
+  // onto the same file.
+  if (/^[A-Za-z0-9_-]+$/.test(vaultId)) return join(seenDir(), `${vaultId}.json`);
+  const safe = vaultId.replace(/[^A-Za-z0-9_-]/g, "_");
+  const disambig = createHash("sha256").update(vaultId).digest("hex").slice(0, 12);
+  return join(seenDir(), `${safe}_${disambig}.json`);
+};
 
 const pathsFile = (): string => join(seenDir(), "paths.json");
 
@@ -92,17 +102,15 @@ function readJson<T>(path: string): T | null {
   }
 }
 
-/** Temp file and rename, so a crash never leaves a half-written pin behind. */
+/** Atomic random temp file + fsync + rename, so a crash or symlink never corrupts pins. */
 function writeJson(path: string, value: unknown): void {
   mkdirSync(seenDir(), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, path);
+  writeFileAtomic(path, JSON.stringify(value, null, 2) + "\n", 0o600);
 }
 
 function readSeen(vaultId: string): Seen | null {
   const s = readJson<Seen>(seenPath(vaultId));
-  return s && typeof s === "object" && typeof s.generation === "number" ? s : null;
+  return s && typeof s === "object" && typeof s.generation === "number" && s.vaultId === vaultId ? s : null;
 }
 
 /**
@@ -161,16 +169,32 @@ export interface RollbackWarning {
  * quietly accept the lower number, or the warning would fire once and never
  * again.
  */
+function setGenerationsOf(vault: Vault): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [env, k] of Object.entries(vault.data.setKeys ?? {})) out[env] = k.generation;
+  return out;
+}
+
+function findSetRollback(seen: Seen, setKeys: Record<string, { generation: number }> | undefined): { set: string; seen: number; now: number } | null {
+  if (!seen.setGenerations || !setKeys) return null;
+  for (const [env, k] of Object.entries(setKeys)) {
+    const prev = Object.hasOwn(seen.setGenerations, env) ? seen.setGenerations[env] : undefined;
+    if (prev !== undefined && k.generation < prev) return { set: env, seen: prev, now: k.generation };
+  }
+  return null;
+}
+
 export function checkAndRecord(vault: Vault): RollbackWarning | null {
   const vaultId = vault.data.id;
   const generation = vault.data.dek.generation;
+  const setGens = setGenerationsOf(vault);
   const members = vault.members().map((m) => m.name).sort();
   const seen = readSeen(vaultId);
 
   if (!seen) {
     // Trust on first use. The roster and the key are pinned on the first
     // decryption, where the data key is in hand to commit to.
-    writeSeen(vaultId, { generation, members });
+    writeSeen(vaultId, { generation, ...(Object.keys(setGens).length ? { setGenerations: setGens } : {}), members });
     return null;
   }
 
@@ -182,6 +206,15 @@ export function checkAndRecord(vault: Vault): RollbackWarning | null {
       reappeared: members.filter((m) => !seen.members.includes(m)),
     };
   }
+  const setRb = findSetRollback(seen, vault.data.setKeys);
+  if (setRb) {
+    return {
+      vaultId,
+      seenGeneration: setRb.seen,
+      nowGeneration: setRb.now,
+      reappeared: members.filter((m) => !seen.members.includes(m)),
+    };
+  }
 
   // Once a vault is pinned, the mark moves only after a decryption has checked
   // the vault (recordTrusted). Advancing it here, on a bare open, let a forged
@@ -189,13 +222,9 @@ export function checkAndRecord(vault: Vault): RollbackWarning | null {
   // whether it was genuine — every real vault afterwards read as rolled back.
   if (seen.commits) return null;
 
-  // Membership is compared by content, not by length: adding a member does not
-  // mint a new key generation, so a vault whose roster changed without growing
-  // — a rename, or one member swapped for another — would otherwise leave a
-  // stale name list behind, and `reappeared` would then name the wrong people.
   const sameMembers = members.length === seen.members.length && members.every((m, i) => m === seen.members[i]);
   if (generation > seen.generation || !sameMembers) {
-    writeSeen(vaultId, { generation, members });
+    writeSeen(vaultId, { generation, ...(Object.keys(setGens).length ? { setGenerations: setGens } : {}), members });
   }
   return null;
 }
@@ -205,21 +234,34 @@ export function inspect(vault: Vault): RollbackWarning | null {
   const seen = readSeen(vault.data.id);
   if (!seen) return null;
   const generation = vault.data.dek.generation;
-  if (generation >= seen.generation) return null;
-  return {
-    vaultId: vault.data.id,
-    seenGeneration: seen.generation,
-    nowGeneration: generation,
-    reappeared: vault.members().map((m) => m.name).filter((m) => !seen.members.includes(m)),
-  };
+  if (generation < seen.generation) {
+    return {
+      vaultId: vault.data.id,
+      seenGeneration: seen.generation,
+      nowGeneration: generation,
+      reappeared: vault.members().map((m) => m.name).filter((m) => !seen.members.includes(m)),
+    };
+  }
+  const setRb = findSetRollback(seen, vault.data.setKeys);
+  if (setRb) {
+    return {
+      vaultId: vault.data.id,
+      seenGeneration: setRb.seen,
+      nowGeneration: setRb.now,
+      reappeared: vault.members().map((m) => m.name).filter((m) => !seen.members.includes(m)),
+    };
+  }
+  return null;
 }
 
 /** Deliberately accept the current state — for a real restore from backup. */
 export function acceptCurrent(vault: Vault): void {
   // The high-water mark is *set*, not merged upward: accepting a restore means
   // accepting its lower generation as the newest this machine has seen.
+  const setGens = setGenerationsOf(vault);
   writeSeen(vault.data.id, {
     generation: vault.data.dek.generation,
+    setGenerations: setGens,
     members: vault.members().map((m) => m.name).sort(),
   });
 }
@@ -279,11 +321,18 @@ export interface Pending {
   commitMismatch?: boolean;
   /** This vault was signed when this machine last saw it, and is not now. */
   downgraded?: boolean;
+  /** The vault key or a restricted set key went backwards to an older generation. */
+  rolledBack?: { seen: number; now: number; set?: string };
+  /** A pinned recipient's public key changed under the same fingerprint. */
+  pkChanged?: { fingerprint: string; name: string }[];
+  /** On an unsigned vault, a key wrap exists for no listed authorized member. */
+  unlistedWraps?: string[];
 }
 
 export const hasProblems = (p: Pending): boolean =>
   Boolean(
     p.replaced || p.keyChanged || p.unsigned || p.unknownSigner || p.commitMismatch || p.downgraded ||
+      p.rolledBack || p.pkChanged?.length || p.unlistedWraps?.length ||
       (p.added.length && !p.signedBy),
   );
 
@@ -350,13 +399,49 @@ export function pendingChanges(view: TrustView): Pending {
   const pinnedCommit = seen?.commits?.[commitSlot(view)];
   if (pinnedCommit && pinnedCommit !== commit) pending.keyChanged = { generation: view.generation };
 
-  if (seen?.recipients) {
-    for (const [fp, r] of Object.entries(view.recipients)) {
-      if (!Object.hasOwn(seen.recipients, fp)) pending.added.push({ fingerprint: fp, name: r.name, pk: r.pk });
+  // Rollback detection is enforced here (not only as a CLI stderr warning) so
+  // replaying a genuine older signed vault can never resurrect revoked admins,
+  // undo scoped/CI revocations, or seal new secrets under a revoked key.
+  if (seen) {
+    if (!view.set && view.generation < seen.generation) {
+      pending.rolledBack = { seen: seen.generation, now: view.generation };
+    } else if (view.data.dek.generation < seen.generation) {
+      pending.rolledBack = { seen: seen.generation, now: view.data.dek.generation };
+    } else {
+      const setRb = findSetRollback(seen, view.data.setKeys);
+      if (setRb) pending.rolledBack = setRb;
     }
+  }
+
+  if (seen?.recipients) {
+    const pkChanged: { fingerprint: string; name: string }[] = [];
+    for (const [fp, r] of Object.entries(view.recipients)) {
+      if (!Object.hasOwn(seen.recipients, fp)) {
+        pending.added.push({ fingerprint: fp, name: r.name, pk: r.pk });
+      } else if (seen.recipients[fp].pk !== r.pk) {
+        pkChanged.push({ fingerprint: fp, name: r.name });
+      }
+    }
+    if (pkChanged.length) pending.pkChanged = pkChanged;
     for (const [fp, r] of Object.entries(seen.recipients)) {
       if (!Object.hasOwn(view.recipients, fp)) pending.removed.push(r.name);
     }
+  }
+
+  // On unsigned vaults, catch hidden key wraps with no authorized member behind them.
+  if (view.data.scheme !== SCHEME_V3) {
+    const badWraps: string[] = [];
+    for (const fp of Object.keys(view.data.dek.wraps)) {
+      const r = Object.hasOwn(view.data.recipients, fp) ? view.data.recipients[fp] : undefined;
+      if (!r || r.sets) badWraps.push(fp);
+    }
+    for (const [env, k] of Object.entries(view.data.setKeys ?? {})) {
+      for (const fp of Object.keys(k.wraps)) {
+        const r = Object.hasOwn(view.data.recipients, fp) ? view.data.recipients[fp] : undefined;
+        if (!r || (r.sets && !r.sets.includes(env))) badWraps.push(`${env}:${fp}`);
+      }
+    }
+    if (badWraps.length) pending.unlistedWraps = badWraps;
   }
 
   if (view.data.scheme === SCHEME_V3) {
@@ -397,26 +482,35 @@ export function recordTrusted(view: TrustView, opts: { noticed?: boolean } = {})
   const commits = { ...(seen?.commits ?? {}), [commitSlot(view)]: commitOf(view) };
   const recipients: Record<string, PinnedRecipient> = {};
   for (const [fp, r] of Object.entries(view.recipients)) {
-    const full = view.data.recipients[fp];
-    const admin = full?.role === "admin" && !full.ci && !full.sets;
+    const full = Object.hasOwn(view.data.recipients, fp) ? view.data.recipients[fp] : undefined;
+    const admin = full?.role === "admin" && full.ci !== true && !full.sets;
     recipients[fp] = { name: r.name, pk: r.pk, ...(admin ? { admin: true } : {}) };
   }
   const signed = view.data.scheme === SCHEME_V3 && verifyHeader(view.data).ok;
   const admins: Record<string, string> = {};
   if (signed) {
     for (const [fp, r] of Object.entries(view.data.recipients)) {
-      if (r.role === "admin" && !r.ci && !r.sets && r.spk) admins[fp] = r.spk;
+      if (r.role === "admin" && r.ci !== true && !r.sets && r.spk) admins[fp] = r.spk;
     }
   }
-  // Only the vault key's generation drives the rollback mark.
-  const newer = view.set ? false : !seen || view.generation >= seen.generation;
+  // Never let a rolled-back vault overwrite pinned admins, recipients, or set high-water marks.
+  const dekGen = view.set ? view.data.dek.generation : view.generation;
+  const rolledBackDek = Boolean(seen && dekGen < seen.generation);
+  const rolledBackSet = Boolean(seen && findSetRollback(seen, view.data.setKeys));
+  const newer = !seen || (!rolledBackDek && !rolledBackSet && dekGen >= seen.generation);
+  const setGenerations: Record<string, number> = { ...(seen?.setGenerations ?? {}) };
+  for (const [env, k] of Object.entries(view.data.setKeys ?? {})) {
+    const prev = Object.hasOwn(setGenerations, env) ? setGenerations[env] : 0;
+    if (k.generation > prev) setGenerations[env] = k.generation;
+  }
   writeSeen(view.vaultId, {
-    recipients,
+    recipients: rolledBackDek || rolledBackSet ? (seen?.recipients ?? recipients) : recipients,
     commits,
-    ...(signed ? { admins, signed: true } : {}),
+    ...(Object.keys(setGenerations).length ? { setGenerations } : {}),
+    ...(signed && !rolledBackDek && !rolledBackSet ? { admins, signed: true } : {}),
     // The rollback mark only moves forward here; `hush verify --accept` is the
     // one deliberate way down.
-    generation: seen && !newer ? seen.generation : view.set ? (seen?.generation ?? view.data.dek.generation) : view.generation,
+    generation: seen && !newer ? seen.generation : dekGen,
     members: seen && !newer ? seen.members : Object.values(view.recipients).map((r) => r.name).sort(),
     ...(opts.noticed || !seen ? { noticed: Math.max(seen?.noticed ?? 0, view.set ? 0 : view.generation) } : {}),
   });
@@ -448,8 +542,8 @@ export function verifyTrust(view: TrustView): string[] {
   }
   if (pending.firstUse && pending.signedBy) {
     notices.push(
-      `first look at this vault from this machine: signed by ${safeText(pending.signedBy.name, 64)}. ` +
-        `Check it is really them: hush team verify ${safeText(pending.signedBy.name, 64)}`,
+      `first look at this vault from this machine: signed by ${safeText(pending.signedBy.name, 64)} (${pending.signedBy.fingerprint}). ` +
+        `Check it is really them: hush team verify ${pending.signedBy.fingerprint}`,
     );
   }
   recordTrusted(view, { noticed: pending.rotated });
@@ -464,17 +558,31 @@ export function verifyTrust(view: TrustView): string[] {
 export function acceptPending(view: TrustView, shown: Pending): void {
   const now = pendingChanges(view);
   const same =
+    now.vaultId === shown.vaultId &&
     now.commit === shown.commit &&
     now.generation === shown.generation &&
-    now.added.map((a) => a.fingerprint).sort().join() === shown.added.map((a) => a.fingerprint).sort().join() &&
+    now.added.map((a) => `${a.fingerprint}:${a.pk}`).sort().join() === shown.added.map((a) => `${a.fingerprint}:${a.pk}`).sort().join() &&
     (now.replaced?.was ?? "") === (shown.replaced?.was ?? "") &&
-    (now.unknownSigner?.fingerprint ?? "") === (shown.unknownSigner?.fingerprint ?? "");
+    (now.unknownSigner?.fingerprint ?? "") === (shown.unknownSigner?.fingerprint ?? "") &&
+    (now.unknownSigner?.spk ?? "") === (shown.unknownSigner?.spk ?? "") &&
+    Boolean(now.downgraded) === Boolean(shown.downgraded);
   if (!same) {
     throw new Error("The vault changed again while you were looking at it. Run `hush team accept` again.");
   }
-  if (now.unsigned || now.commitMismatch) {
+  if (now.unsigned || now.commitMismatch || now.downgraded) {
     throw new Error(
-      "This vault's signature does not hold, so there is nothing trustworthy to accept. Restore it (hush team reject shows how).",
+      "This vault's signature does not hold (or was downgraded from signed to unsigned), so it cannot be accepted. Restore it (hush team reject shows how).",
+    );
+  }
+  if (now.rolledBack) {
+    throw new Error(
+      `This vault went backwards to generation ${now.rolledBack.now} (was ${now.rolledBack.seen}). ` +
+        "If you intentionally restored an older backup, run `hush verify --accept` instead.",
+    );
+  }
+  if (now.pkChanged?.length || now.unlistedWraps?.length) {
+    throw new Error(
+      "This vault contains an altered recipient key or unlisted key wrap, which no hush command produces. Restore the vault (hush team reject shows how).",
     );
   }
   // A different data key behind a generation already seen is the one change no
@@ -538,8 +646,27 @@ export function describeTrustProblems(p: Pending): string[] {
   }
   if (p.unknownSigner) {
     lines.push(
-      `This vault is signed by ${safeText(p.unknownSigner.name, 64) ?? "someone"}, an admin this machine has not seen before.`,
-      `  Check it is really them before accepting: hush team verify ${safeText(p.unknownSigner.name, 64) ?? ""}`,
+      `This vault is signed by ${safeText(p.unknownSigner.name, 64) ?? "someone"} (${p.unknownSigner.fingerprint}), an admin this machine has not seen before.`,
+      `  Check it is really them before accepting: hush team verify ${p.unknownSigner.fingerprint}`,
+    );
+  }
+  if (p.rolledBack) {
+    lines.push(
+      `This vault went BACKWARDS${p.rolledBack.set ? ` on set "${safeText(p.rolledBack.set, 64)}"` : ""}: key generation ${p.rolledBack.now}, but ${p.rolledBack.seen} was seen before.`,
+      "  Replaying an older vault would restore revoked members' access and could seal new secrets under a revoked key.",
+      "  If you intentionally restored a backup:  hush verify --accept",
+    );
+  }
+  if (p.pkChanged?.length) {
+    lines.push(
+      `A member's public key changed under an existing fingerprint (${p.pkChanged.map((x) => `${safeText(x.name, 64)} (${x.fingerprint})`).join(", ")}).`,
+      "  No hush command replaces a key in place. Treat this vault as forged.",
+    );
+  }
+  if (p.unlistedWraps?.length) {
+    lines.push(
+      `This vault has ${p.unlistedWraps.length} key wrap(s) belonging to no authorized member (${p.unlistedWraps.slice(0, 4).join(", ")}).`,
+      "  Someone could decrypt the vault without appearing in hush team ls. Treat it as forged.",
     );
   }
   if (p.keyChanged) {
@@ -560,7 +687,7 @@ export function describeTrustProblems(p: Pending): string[] {
   }
   // A signature that does not hold is not something to accept: nobody can
   // vouch for the forged part, whoever you ask. Restoring is the only way out.
-  if (p.unsigned || p.commitMismatch || p.downgraded || p.keyChanged) {
+  if (p.unsigned || p.commitMismatch || p.downgraded || p.keyChanged || p.rolledBack || p.pkChanged?.length || p.unlistedWraps?.length) {
     lines.push("  This cannot be accepted. Restore the vault from before it changed:  hush team reject   (shows how)");
   } else {
     lines.push("  If you expected this:  hush team accept", "  If you did not:        hush team reject   (how to undo it)");

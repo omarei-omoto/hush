@@ -365,6 +365,13 @@ export abstract class VaultCore {
       const wrap = this.data.dek.wraps[c.fp];
       if (!wrap) continue;
       if (this.dekCache?.fp === c.fp) return this.dekCache.dek;
+      // On a signed vault loaded from disk (not an unsaved in-memory edit),
+      // check the header BEFORE touching hardware keys so a forged file never
+      // prompts Touch ID or blinks a YubiKey.
+      if (this.data.scheme === SCHEME_V3 && trustHook && !this.structural && !this.trusted) {
+        const hdr = verifyHeader(this.data);
+        if (!hdr.ok) trustHook.verify(this.trustView(Buffer.alloc(32)));
+      }
       const dek = this.unwrap(wrap, id);
 
       // Unwrapping proves the key was wrapped *to* you, not *by* a member: a
@@ -397,6 +404,10 @@ export abstract class VaultCore {
       if (!wrap) continue;
       const cached = this.setKeyCache.get(env);
       if (cached?.fp === c.fp) return cached.key;
+      if (this.data.scheme === SCHEME_V3 && trustHook && !this.structural && !this.trustedSets.has(env)) {
+        const hdr = verifyHeader(this.data);
+        if (!hdr.ok) trustHook.verify(this.trustView(Buffer.alloc(32), env));
+      }
       const key = this.unwrap(wrap, id);
       const t = this.trustedSets.get(env);
       const known = t?.generation === k.generation && t.key.equals(key);
@@ -459,7 +470,7 @@ export abstract class VaultCore {
   /** Is this identity an admin who could sign a change to the header? */
   isAdmin(id: Opener): boolean {
     const me = this.myRecipient(id);
-    return Boolean(me && me[1].role === "admin" && !me[1].ci && !me[1].sets);
+    return Boolean(me && me[1].role === "admin" && me[1].ci !== true && !me[1].sets);
   }
 
   // --------------------------------------------------------------- members

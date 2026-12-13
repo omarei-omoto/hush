@@ -181,9 +181,14 @@ async function main(): Promise<void> {
   if (command === "ui") {
     const a = parseArgs(argv.slice(1));
     const namedUi = str(a, "vault");
-    if (namedUi) process.env.HUSH_VAULT = namedUi.includes("/") ? resolvePath(namedUi) : namedVaultPath(namedUi);
+    if (namedUi) process.env.HUSH_VAULT = /[/\\]/.test(namedUi) ? resolvePath(namedUi) : namedVaultPath(namedUi);
     const portRaw = str(a, "port");
-    return serveUi({ port: portRaw ? Number(portRaw) : undefined, open: !bool(a, "no-open") });
+    let port: number | undefined;
+    if (portRaw !== undefined) {
+      port = Number(portRaw);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) die(`Invalid port: "${portRaw}".`, "Pass a number between 0 and 65535.");
+    }
+    return serveUi({ port, open: !bool(a, "no-open") });
   }
 
   const handler = COMMANDS[command];
@@ -191,7 +196,7 @@ async function main(): Promise<void> {
     const parsed = parseArgs(argv.slice(1));
     // `--vault personal` targets a named vault in ~/.hush/vaults, from anywhere.
     const named = str(parsed, "vault");
-    if (named) process.env.HUSH_VAULT = named.includes("/") ? resolvePath(named) : namedVaultPath(named);
+    if (named) process.env.HUSH_VAULT = /[/\\]/.test(named) ? resolvePath(named) : namedVaultPath(named);
     await handler(parsed);
     return;
   }

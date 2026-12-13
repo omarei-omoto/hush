@@ -12,7 +12,7 @@
  * returned by any MCP tool.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -21,8 +21,9 @@ import {
   type Identity, type Opener, type Signer,
 } from "./crypto.ts";
 import { ageIdentityPath, recipientsForIdentity, ageAvailable } from "./age.ts";
-import { powershellPath, restrictToOwner } from "./platform.ts";
+import { powershellPath, restrictToOwner, scrubbedSystemEnv } from "./platform.ts";
 import { loadEnclaveIdentity } from "./enclave.ts";
+import { writeFileAtomic } from "./vault-files.ts";
 
 /**
  * Resolved per call. As a module constant this captured HUSH_HOME at import,
@@ -43,7 +44,8 @@ const keychainUsable = (): boolean =>
   (platform() === "darwin" || platform() === "win32") && process.env.HUSH_NO_KEYCHAIN !== "1";
 
 /** What the secure store is called here, for `hush doctor` and the ladder. */
-export const storeLabel = (): string => (platform() === "win32" ? "Windows DPAPI" : "macOS Keychain");
+export const storeLabel = (): string =>
+  platform() === "win32" ? "Windows DPAPI" : platform() === "darwin" ? "macOS Keychain" : "OS keychain";
 
 /** Whether an identity's source is the OS's secure store rather than a loose file. */
 export const isSecureStore = (source: string | undefined): boolean =>
@@ -74,6 +76,7 @@ function powershell(script: string, input: string): string | null {
     input,
     encoding: "utf8",
     windowsHide: true,
+    env: scrubbedSystemEnv("windows-ps"),
     stdio: ["pipe", "pipe", "ignore"],
   });
   return r.status === 0 ? r.stdout : null;
@@ -90,19 +93,43 @@ function dpapiSet(account: string, secret: string): boolean {
   const sealed = powershell(DPAPI_PROTECT, secret);
   if (!sealed) return false;
   mkdirSync(hushHome(), { recursive: true, mode: 0o700 });
-  writeFileSync(dpapiFile(account), sealed.trim(), { mode: 0o600 });
-  restrictToOwner(dpapiFile(account));
+  const file = dpapiFile(account);
+  writeFileAtomic(file, sealed.trim(), 0o600);
+  if (!restrictToOwner(file)) return false;
   return dpapiGet(account) === secret;
 }
+
+/** Test seam (in-process only, never an env var) for inspecting `security` invocations without touching the real Keychain. */
+let securityOverride: string | null = null;
+export function setSecurityBinaryForTests(path: string | null): void {
+  securityOverride = path;
+}
+
+/** /usr/bin/security, only if it is a root-owned file nobody else can write. */
+function trustedSecurity(): string | null {
+  if (securityOverride) return securityOverride;
+  const p = "/usr/bin/security";
+  try {
+    const st = statSync(p);
+    if (!st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0) return null;
+    return p;
+  } catch {
+    return null;
+  }
+}
+
+const SAFE_KEYCHAIN_ACCOUNT = /^[A-Za-z0-9_.-]{1,64}$/;
 
 function keychainGet(account: string): string | null {
   if (!keychainUsable()) return null;
   if (platform() === "win32") return dpapiGet(account);
+  const sec = trustedSecurity();
+  if (!sec || !SAFE_KEYCHAIN_ACCOUNT.test(account)) return null;
   try {
     return execFileSync(
-      "security",
+      sec,
       ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      { encoding: "utf8", env: securityOverride ? process.env : scrubbedSystemEnv("macos-helper"), stdio: ["ignore", "pipe", "ignore"] },
     ).trim();
   } catch {
     return null;
@@ -112,16 +139,24 @@ function keychainGet(account: string): string | null {
 function keychainSet(account: string, secret: string): boolean {
   if (!keychainUsable()) return false;
   if (platform() === "win32") return dpapiSet(account, secret);
+  const sec = trustedSecurity();
+  if (!sec || !SAFE_KEYCHAIN_ACCOUNT.test(account)) return false;
   try {
-    // `-w` with no value makes security read the password from stdin. Passing
-    // it as an argument would expose the private key in the process table to
-    // every other process on the machine for the life of the call.
-    execFileSync(
-      "security",
-      ["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
-      { input: secret, stdio: ["pipe", "ignore", "ignore"] },
-    );
-    return true;
+    // Use `security -i` (interactive command mode on stdin) with `-X <hex>` so:
+    // 1. the secret never appears in argv / `ps`;
+    // 2. `security` never opens `/dev/tty` via getpass() (which `-w` with no
+    //    argument does — hanging interactively and failing non-interactively);
+    // 3. hex encoding avoids any quoting/escaping ambiguity.
+    const hex = Buffer.from(secret, "utf8").toString("hex");
+    const cmd = `add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${account} -X ${hex}\n`;
+    const r = spawnSync(sec, ["-i"], {
+      input: cmd,
+      encoding: "utf8",
+      env: securityOverride ? process.env : scrubbedSystemEnv("macos-helper"),
+      stdio: ["pipe", "ignore", "pipe"],
+    });
+    if (r.status !== 0) return false;
+    return keychainGet(account) === secret;
   } catch {
     return false;
   }
@@ -216,10 +251,10 @@ export function createIdentity(account = "default", force = false): ResolvedIden
     return { ...id, source: storeLabel() };
   }
   mkdirSync(hushHome(), { recursive: true, mode: 0o700 });
-  writeFileSync(identityFile(), encoded, { mode: 0o600 });
-  chmodSync(identityFile(), 0o600);
-  restrictToOwner(identityFile());
-  return { ...id, source: identityFile() };
+  const file = identityFile();
+  writeFileAtomic(file, encoded, 0o600);
+  restrictToOwner(file);
+  return { ...id, source: file };
 }
 
 /**
@@ -360,9 +395,9 @@ export function signerFor(id: Opener, create = false): Signer | null {
   const encoded = SSK_PREFIX + randomBytes(32).toString("base64url");
   if (!keychainSet("signing", encoded)) {
     mkdirSync(hushHome(), { recursive: true, mode: 0o700 });
-    writeFileSync(signingFile(), encoded, { mode: 0o600 });
-    chmodSync(signingFile(), 0o600);
-    restrictToOwner(signingFile());
+    const file = signingFile();
+    writeFileAtomic(file, encoded, 0o600);
+    restrictToOwner(file);
   }
   return signerFor(id, false);
 }

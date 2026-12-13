@@ -171,7 +171,7 @@ export abstract class VaultValues extends VaultCore {
 
   /** A set by this name exists, whether or not it holds anything yet. */
   hasSet(name: string): boolean {
-    return Boolean(this.data.envs[name]);
+    return Object.hasOwn(this.data.envs, name);
   }
 
   /**
@@ -253,7 +253,9 @@ export abstract class VaultValues extends VaultCore {
    * about a vault that was upgraded value by value.
    */
   protected aadGen(entry: SecretEntry): number | undefined {
-    return entry.v === 2 ? entry.gen : undefined;
+    if (entry.v === undefined) return undefined;
+    if (entry.v === 2) return entry.gen;
+    throw new ValidationError(`Unsupported value AAD version: ${entry.v}`);
   }
 
   protected sealEntry(key: Buffer, env: string, name: string, value: string, prev?: Partial<SecretEntry>): SecretEntry {

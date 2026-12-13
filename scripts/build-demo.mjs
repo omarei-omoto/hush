@@ -139,7 +139,7 @@ export async function buildWorld(base, now = Date.now()) {
     lib.describeEnv(s.set, { label: s.label, ...(s.group ? { group: s.group } : {}) });
   }
   lib.save();
-  writeFileSync(join(home, "policy.json"), JSON.stringify({ requireApproval: ["run", "reveal", "push"] }) + "\n");
+  writeFileSync(join(home, "policy.json"), JSON.stringify({ requireApproval: ["run", "reveal", "request"] }) + "\n");
 
   const roots = {};
   for (const p of PROJECTS) {
@@ -364,7 +364,7 @@ function renamed(answers, world) {
  */
 function onAMac(answers) {
   for (const a of Object.values(answers)) {
-    if (a?.posture?.next?.command === "hush id --create --force") {
+    if (a?.posture?.next?.command === "hush secure --keychain") {
       a.posture = {
         rung: 3,
         name: "approved use",

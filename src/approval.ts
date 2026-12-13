@@ -224,11 +224,14 @@ export async function requestApproval(
   // One place a grant can live: this process's map. Nothing is read from the
   // project, so there is nothing there for an agent to write — see the comment
   // above `granted` for why "run" was not exempted from that.
+  // One-shot requests (sessionGrant: false) never consume a cached window.
   const key = grantKey(hushDir, req.scope);
-  const until = granted.get(key);
-  if (until && until > Date.now()) {
-    granted.set(key, until);
-    return { decision: "session", code, cached: true, via: "cache" };
+  if (req.sessionGrant !== false) {
+    const until = granted.get(key);
+    if (until && until > Date.now()) {
+      granted.set(key, until);
+      return { decision: "session", code, cached: true, via: "cache" };
+    }
   }
 
   const timeoutMs = req.timeoutMs ?? 120_000;
@@ -249,9 +252,11 @@ export async function requestApproval(
   }
 
   if (mode !== "off") {
-    // The reason string is the only thing the system sheet shows, so it has to
-    // name the real action rather than say "authenticate".
-    const reason = [req.summary, (req.detail ?? [])[0]].filter(Boolean).join(" — ");
+    // The reason string is the only thing the system sheet shows, so include
+    // key context lines (who asked, what gets sent/injected) rather than only detail[0].
+    const important = (req.detail ?? []).filter((l) => /^(From:|To:|Injects:|Sends:|Using sets:)/.test(l));
+    const ctx = important.length ? important.slice(0, 3) : (req.detail ?? []).slice(0, 2);
+    const reason = promptLine([req.summary, ...ctx].filter(Boolean).join(" — "), 240);
     const bio = await deps.authenticate(reason, Math.min(timeoutMs, 60_000));
 
     if (bio === "ok") {
@@ -378,7 +383,9 @@ export async function promptForSecretNatively(
 ): Promise<SecretEntryResult> {
   const backend = currentBackend(deps);
   if (!backend) return { value: null, cancelled: false };
-  return backend.enterSecret({ title: "hush — add a secret", lines: context, label }, timeoutMs);
+  const clean = context.map((l) => promptLine(l));
+  const lines = clean.length > MAX_DETAIL_LINES ? [...clean.slice(0, MAX_DETAIL_LINES - 1), `… and ${clean.length - MAX_DETAIL_LINES + 1} more`] : clean;
+  return backend.enterSecret({ title: "hush — add a secret", lines, label: promptLine(label, 120) }, timeoutMs);
 }
 
 export const nativeDialogsAvailable = (): boolean => currentBackend() !== null;

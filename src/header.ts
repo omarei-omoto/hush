@@ -85,11 +85,11 @@ export type HeaderCheck = { ok: true; by: string } | { ok: false; why: string };
 export function verifyHeader(data: VaultFile): HeaderCheck {
   const sig = data.signature;
   if (!sig) return { ok: false, why: "it is not signed" };
-  const signer = data.recipients[sig.by];
+  const signer = Object.hasOwn(data.recipients, sig.by) ? data.recipients[sig.by] : undefined;
   if (!signer) return { ok: false, why: "it is signed by someone who is not a member" };
   // The name comes from the file: whoever forged it chose it.
   const name = safeText(signer.name, 64) ?? "someone";
-  if (signer.role !== "admin" || signer.ci) return { ok: false, why: `it is signed by ${name}, who is not an admin` };
+  if (signer.role !== "admin" || signer.ci === true) return { ok: false, why: `it is signed by ${name}, who is not an admin` };
   if (!signer.spk) return { ok: false, why: `${name} has no signing key in the vault` };
   let spk: Buffer;
   try {
@@ -103,12 +103,12 @@ export function verifyHeader(data: VaultFile): HeaderCheck {
   // Every key wrap must belong to someone the signed header lists as able to
   // hold it; anything else is a way in the signature never saw.
   for (const fp of Object.keys(data.dek.wraps)) {
-    const r = data.recipients[fp];
+    const r = Object.hasOwn(data.recipients, fp) ? data.recipients[fp] : undefined;
     if (!r || r.sets) return { ok: false, why: "a wrap of the vault key belongs to no full member" };
   }
   for (const [env, k] of Object.entries(data.setKeys ?? {})) {
     for (const fp of Object.keys(k.wraps)) {
-      const r = data.recipients[fp];
+      const r = Object.hasOwn(data.recipients, fp) ? data.recipients[fp] : undefined;
       if (!r || (r.sets && !r.sets.includes(env))) return { ok: false, why: `a wrap of set "${env}"'s key belongs to no member of it` };
     }
   }

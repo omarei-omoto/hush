@@ -3,7 +3,7 @@
  */
 import { dirname, basename } from "node:path";
 import { spawnSync } from "node:child_process";
-import { audit, safeText } from "../vault.ts";
+import { Vault, audit, safeText } from "../vault.ts";
 import { requireIdentity, signerFor } from "../identity.ts";
 import { safetyNumber, decodeSpk } from "../crypto.ts";
 import { pendingChanges, hasProblems, acceptPending, unacceptedMembers, describeTrustProblems } from "../integrity.ts";
@@ -90,19 +90,29 @@ export async function cmdTeam(a: Args): Promise<void> {
   }
 
   if (sub === "verify") {
-    const name = a._[1];
-    if (!name) die("Usage: hush team verify <name>");
-    const them = Object.entries(vault.data.recipients).find(([, r]) => r.name === name);
-    if (!them) die(`No member named "${name}".`);
-    if (!them[1].spk) die(`${name} has no signing key in this vault, so there is nothing to compare.`);
-    const mine = signerFor(id);
+    const query = a._[1];
+    if (!query) die("Usage: hush team verify <name-or-fingerprint>");
+    let them: [string, (typeof vault.data.recipients)[string]] | undefined;
+    if (Object.hasOwn(vault.data.recipients, query)) {
+      them = [query, vault.data.recipients[query]];
+    } else {
+      const matches = Object.entries(vault.data.recipients).filter(([, r]) => r.name === query || safeText(r.name, 64) === query);
+      if (matches.length > 1) {
+        const list = matches.map(([fp, r]) => `${shown(r.name, 64)} (${fp}${vault.data.signature?.by === fp ? ", vault signer" : ""})`).join(", ");
+        die(`More than one member matches "${query}": ${list}.`, "Pass the fingerprint instead: hush team verify <fingerprint>");
+      }
+      them = matches[0];
+    }
+    if (!them) die(`No member named "${query}".`);
+    if (!them[1].spk) die(`${shown(them[1].name, 64)} has no signing key in this vault, so there is nothing to compare.`);
+    const mine = signerFor(id, true);
     if (!mine) die("This machine has no signing key to compare with.");
     const number = safetyNumber(mine.spk, decodeSpk(them[1].spk));
-    info(bold(`Safety number for you and ${shown(name, 64)}:`));
+    info(bold(`Safety number for you and ${shown(them[1].name, 64)} (${them[0]}):`));
     info("");
     for (let i = 0; i < 12; i += 4) info(`  ${number.split(" ").slice(i, i + 4).join("  ")}`);
     info("");
-    info(dim(`  ${shown(name, 64)} runs hush team verify <you> and reads theirs out. If every digit matches, the key`));
+    info(dim(`  ${shown(them[1].name, 64)} runs hush team verify <you> and reads theirs out. If every digit matches, the key`));
     info(dim("  this vault lists for them really is theirs — over a call, not over the chat the key came through."));
     return;
   }
@@ -157,7 +167,10 @@ export async function cmdTeam(a: Args): Promise<void> {
       }
       if (!(await confirm("Have you checked this with whoever made the change? Accept it"))) return info(dim("nothing accepted"));
     }
-    acceptPending(view, pending);
+    // Re-read the vault from disk right before recording trust so a file edit
+    // that landed while the prompt was up cannot sneak past what was shown.
+    const freshView = Vault.open(vault.path).reviewView(id);
+    acceptPending(freshView, pending);
     audit(hushDir, {
       actor: "cli",
       action: "team.accept",

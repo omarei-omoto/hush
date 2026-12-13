@@ -15,7 +15,7 @@ import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
 import { join as joinPath } from "node:path";
 import type { Decision, SecretEntryResult } from "./approval.ts";
-import { powershellPath } from "./platform.ts";
+import { powershellPath, scrubbedSystemEnv } from "./platform.ts";
 
 /** The dialog toolkits hush knows how to drive. */
 export type BackendName = "osascript" | "zenity" | "kdialog" | "powershell";
@@ -52,9 +52,15 @@ interface RunResult {
   err: string;
 }
 
-function run(cmd: string, args: string[], timeoutMs: number): Promise<RunResult> {
+function run(
+  cmd: string,
+  args: string[],
+  timeoutMs: number,
+  envKind?: "dialog-posix" | "windows-ps",
+): Promise<RunResult> {
+  const env = envKind ? scrubbedSystemEnv(envKind) : process.env;
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 1 << 20, windowsHide: true }, (err, stdout, stderr) => {
+    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 1 << 20, windowsHide: true, env }, (err, stdout, stderr) => {
       const e = err as (NodeJS.ErrnoException & { code?: number | string; killed?: boolean }) | null;
       resolve({
         ok: !e,
@@ -66,6 +72,10 @@ function run(cmd: string, args: string[], timeoutMs: number): Promise<RunResult>
     });
   });
 }
+
+/** Escape XML/Pango/Qt rich-text metacharacters so dialog text is always plain text. */
+const escapeMarkup = (s: string): string =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 /**
  * Where a dialog program is allowed to live.
@@ -145,14 +155,16 @@ export function waitingFor(ms: number): string {
   return `${Math.floor(s / 60)} min ${s % 60} s`;
 }
 
-const makeOsascriptBackend = (program: string, reRaiseMs = RE_RAISE_MS): DialogBackend => ({
+const makeOsascriptBackend = (program: string, reRaiseMs = RE_RAISE_MS, scrub = true): DialogBackend => ({
   name: "osascript",
   program,
   async approve(req, timeoutMs) {
     // A one-shot caller (sessionGrant false) gets two buttons: offering a
     // longer window it cannot honour would be a lie, not a convenience.
-    const buttons = req.ttlLabel
-      ? `{"Deny", "Allow once", "Allow 15 min"}`
+    // The session button carries the real configured TTL label (e.g. "Allow 15 min").
+    const sessionBtn = req.ttlLabel ?? null;
+    const buttons = sessionBtn
+      ? `{"Deny", "Allow once", ${asStr(sessionBtn)}}`
       : `{"Deny", "Allow once"}`;
     const deadline = Date.now() + timeoutMs;
 
@@ -169,12 +181,12 @@ const makeOsascriptBackend = (program: string, reRaiseMs = RE_RAISE_MS): DialogB
         `buttons ${buttons} default button "Allow once" ` +
         `with icon caution giving up after ${Math.max(1, Math.ceil(slice / 1000))}`;
 
-      const { ok, killed, out } = await run(program, ["-e", script], slice + 2000);
+      const { ok, killed, out } = await run(program, ["-e", script], slice + 2000, scrub ? "dialog-posix" : undefined);
       if (ok) {
         // The window expired on its own and nobody has answered, so put it back
         // in front of them rather than letting it disappear.
         if (/gave up:true/.test(out)) continue;
-        if (req.ttlLabel && /button returned:Allow 15 min/.test(out)) return "session";
+        if (sessionBtn && out.includes(`button returned:${sessionBtn}`)) return "session";
         if (/button returned:Allow once/.test(out)) return "once";
         return "deny";
       }
@@ -197,13 +209,15 @@ const makeOsascriptBackend = (program: string, reRaiseMs = RE_RAISE_MS): DialogB
       `buttons {"Cancel", "Save"} default button "Save" with icon note ` +
       `giving up after ${Math.floor(timeoutMs / 1000)}`;
 
-    const { ok, out } = await run(program, ["-e", script], timeoutMs + 2000);
-    if (!ok || /gave up:true/.test(out) || /button returned:Cancel/.test(out)) {
+    const { ok, out } = await run(program, ["-e", script], timeoutMs + 2000, scrub ? "dialog-posix" : undefined);
+    // Anchor on AppleScript's exact record framing so a pasted secret containing
+    // "button returned:Cancel" or "gave up:true" is never misread as cancelled.
+    if (!ok || !out.startsWith("button returned:Save, text returned:") || out.endsWith(", gave up:true")) {
       return { value: null, cancelled: true };
     }
-    // `button returned:Save, text returned:<value>, gave up:false`
-    const m = out.match(/text returned:([\s\S]*?)(?:, gave up:(?:true|false))?$/);
-    const value = m ? m[1] : "";
+    const prefix = "button returned:Save, text returned:";
+    const rest = out.slice(prefix.length);
+    const value = rest.endsWith(", gave up:false") ? rest.slice(0, -", gave up:false".length) : rest;
     return { value: value || null, cancelled: !value };
   },
 });
@@ -217,13 +231,14 @@ const makeOsascriptBackend = (program: string, reRaiseMs = RE_RAISE_MS): DialogB
 // plain Deny is that the extra button's own label is written to stdout before
 // it exits, so that is what distinguishes the two exit-1 cases below.
 
-const makeZenityBackend = (program: string): DialogBackend => ({
+const makeZenityBackend = (program: string, scrub = true): DialogBackend => ({
   name: "zenity",
   program,
   async approve(req, timeoutMs) {
     const body = [req.summary, "", ...req.detail, "", `Approval code: ${req.code}`].join("\n");
     const args = [
       "--question",
+      "--no-markup",
       "--title", "hush — approve this?",
       "--text", body,
       "--ok-label", "Allow once",
@@ -231,7 +246,7 @@ const makeZenityBackend = (program: string): DialogBackend => ({
       ...(req.ttlLabel ? ["--extra-button", req.ttlLabel] : []),
       "--timeout", String(Math.max(1, Math.floor(timeoutMs / 1000))),
     ];
-    const { killed, code, out } = await run(program, args, timeoutMs + 2000);
+    const { killed, code, out } = await run(program, args, timeoutMs + 2000, scrub ? "dialog-posix" : undefined);
     if (killed || code === 5) return "timeout";
     if (code === 0) return "once";
     if (req.ttlLabel && code === 1 && out === req.ttlLabel) return "session";
@@ -239,14 +254,15 @@ const makeZenityBackend = (program: string): DialogBackend => ({
   },
 
   async enterSecret(req, timeoutMs) {
-    const body = [...req.lines, "", `Paste the value for ${req.label}:`].join("\n");
+    // zenity --entry does not support --no-markup across versions, so XML-escape text.
+    const body = escapeMarkup([...req.lines, "", `Paste the value for ${req.label}:`].join("\n"));
     const args = [
       "--entry", "--hide-text",
       "--title", req.title,
       "--text", body,
       "--timeout", String(Math.max(1, Math.floor(timeoutMs / 1000))),
     ];
-    const { ok, killed, out } = await run(program, args, timeoutMs + 2000);
+    const { ok, killed, out } = await run(program, args, timeoutMs + 2000, scrub ? "dialog-posix" : undefined);
     if (killed || !ok) return { value: null, cancelled: true };
     return { value: out || null, cancelled: !out };
   },
@@ -260,19 +276,27 @@ const makeZenityBackend = (program: string): DialogBackend => ({
 // `--passivepopup`, a non-interactive notification, takes one) so a timeout
 // here can only ever be node's own `timeout` killing the process.
 
-const makeKdialogBackend = (program: string): DialogBackend => ({
+const makeKdialogBackend = (program: string, scrub = true): DialogBackend => ({
   name: "kdialog",
   program,
   async approve(req, timeoutMs) {
-    const body = [req.summary, "", ...req.detail, "", `Approval code: ${req.code}`].join("\n");
-    const args = [
-      "--title", "hush — approve this?",
-      "--yesnocancel", body,
-      "--yes-label", "Allow once",
-      "--no-label", req.ttlLabel ?? "Deny",
-      "--cancel-label", "Deny",
-    ];
-    const { killed, code } = await run(program, args, timeoutMs);
+    // kdialog auto-detects Qt HTML markup; escaping prevents tag/comment spoofing.
+    const body = escapeMarkup([req.summary, "", ...req.detail, "", `Approval code: ${req.code}`].join("\n"));
+    const args = req.ttlLabel
+      ? [
+          "--title", "hush — approve this?",
+          "--yesnocancel", body,
+          "--yes-label", "Allow once",
+          "--no-label", req.ttlLabel,
+          "--cancel-label", "Deny",
+        ]
+      : [
+          "--title", "hush — approve this?",
+          "--yesno", body,
+          "--yes-label", "Allow once",
+          "--no-label", "Deny",
+        ];
+    const { killed, code } = await run(program, args, timeoutMs, scrub ? "dialog-posix" : undefined);
     if (killed) return "timeout";
     if (code === 0) return "once";
     if (code === 1) return req.ttlLabel ? "session" : "deny";
@@ -280,9 +304,9 @@ const makeKdialogBackend = (program: string): DialogBackend => ({
   },
 
   async enterSecret(req, timeoutMs) {
-    const body = [...req.lines, "", `Paste the value for ${req.label}:`].join("\n");
+    const body = escapeMarkup([...req.lines, "", `Paste the value for ${req.label}:`].join("\n"));
     const args = ["--title", req.title, "--password", body];
-    const { ok, killed, out } = await run(program, args, timeoutMs);
+    const { ok, killed, out } = await run(program, args, timeoutMs, scrub ? "dialog-posix" : undefined);
     if (killed || !ok) return { value: null, cancelled: true };
     return { value: out || null, cancelled: !out };
   },
@@ -314,12 +338,11 @@ export function powershellApprovalScript(
   return `$ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms
 $r = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json
-$f = New-Object Windows.Forms.Form -Property @{ Text=$r.title; TopMost=$true; StartPosition='CenterScreen'; FormBorderStyle='FixedDialog'; MaximizeBox=$false; MinimizeBox=$false; ControlBox=$false; AutoSize=$true; AutoSizeMode='GrowAndShrink'; Padding=12 }
-$l = New-Object Windows.Forms.Label -Property @{ Text=$r.body; AutoSize=$true; MaximumSize=(New-Object Drawing.Size 520,0) }
+$f = New-Object Windows.Forms.Form -Property @{ Text=$r.title; TopMost=$true; StartPosition='CenterScreen'; FormBorderStyle='FixedDialog'; MaximizeBox=$false; MinimizeBox=$false; ControlBox=$false; AutoSize=$true; AutoSizeMode='GrowAndShrink'; Padding=12; Tag='timeout' }
+$l = New-Object Windows.Forms.Label -Property @{ Text=$r.body; UseMnemonic=$false; AutoSize=$true; MaximumSize=(New-Object Drawing.Size 520,0) }
 $p = New-Object Windows.Forms.FlowLayoutPanel -Property @{ FlowDirection='TopDown'; AutoSize=$true }
 $b = New-Object Windows.Forms.FlowLayoutPanel -Property @{ FlowDirection='RightToLeft'; AutoSize=$true; Dock='Fill' }
-$script:answer = 'timeout'
-function Add-Choice($text, $value) { $x = New-Object Windows.Forms.Button -Property @{ Text=$text; AutoSize=$true }; $x.Add_Click({ $script:answer = $value; $f.Close() }.GetNewClosure()); $b.Controls.Add($x) | Out-Null; $x }
+function Add-Choice($text, $value) { $x = New-Object Windows.Forms.Button -Property @{ Text=$text; Tag=$value; AutoSize=$true }; $x.Add_Click({ param($s,$e); $f.Tag = $s.Tag; $f.Close() }); $b.Controls.Add($x) | Out-Null; $x }
 if ($r.ttl) { Add-Choice $r.ttl 'session' | Out-Null }
 $once = Add-Choice 'Allow once' 'once'
 Add-Choice 'Deny' 'deny' | Out-Null
@@ -331,7 +354,7 @@ $raise = New-Object Windows.Forms.Timer -Property @{ Interval=45000 }
 $raise.Add_Tick({ $f.TopMost = $true; $f.Activate() })
 $f.Add_Shown({ $t.Start(); $raise.Start(); $f.Activate() })
 [void]$f.ShowDialog()
-[Console]::Out.Write($script:answer)`;
+[Console]::Out.Write($f.Tag)`;
 }
 
 /** The secret-entry script. Prints the value, or nothing when cancelled. Exported for tests. */
@@ -346,7 +369,7 @@ Add-Type -AssemblyName System.Windows.Forms
 $r = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json
 $f = New-Object Windows.Forms.Form -Property @{ Text=$r.title; TopMost=$true; StartPosition='CenterScreen'; FormBorderStyle='FixedDialog'; MaximizeBox=$false; MinimizeBox=$false; AutoSize=$true; AutoSizeMode='GrowAndShrink'; Padding=12 }
 $p = New-Object Windows.Forms.FlowLayoutPanel -Property @{ FlowDirection='TopDown'; AutoSize=$true }
-$l = New-Object Windows.Forms.Label -Property @{ Text=$r.body; AutoSize=$true; MaximumSize=(New-Object Drawing.Size 520,0) }
+$l = New-Object Windows.Forms.Label -Property @{ Text=$r.body; UseMnemonic=$false; AutoSize=$true; MaximumSize=(New-Object Drawing.Size 520,0) }
 $x = New-Object Windows.Forms.TextBox -Property @{ UseSystemPasswordChar=$true; Width=480 }
 $save = New-Object Windows.Forms.Button -Property @{ Text='Save'; DialogResult='OK' }
 $cancel = New-Object Windows.Forms.Button -Property @{ Text='Cancel'; DialogResult='Cancel' }
@@ -355,17 +378,17 @@ $f.AcceptButton = $save; $f.CancelButton = $cancel
 $t = New-Object Windows.Forms.Timer -Property @{ Interval=$r.ms }
 $t.Add_Tick({ $t.Stop(); $f.DialogResult = 'Cancel'; $f.Close() })
 $f.Add_Shown({ $t.Start(); $f.Activate(); $x.Focus() })
-if ($f.ShowDialog() -eq 'OK') { [Console]::Out.Write($x.Text) }`;
+if ($f.ShowDialog() -eq 'OK') { $bytes = [Text.Encoding]::UTF8.GetBytes($x.Text); $out = [Console]::OpenStandardOutput(); $out.Write($bytes, 0, $bytes.Length); $out.Flush() }`;
 }
 
 const psArgs = (script: string): string[] =>
   ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-STA", "-EncodedCommand", encoded(script)];
 
-const makePowershellBackend = (program: string): DialogBackend => ({
+const makePowershellBackend = (program: string, scrub = true): DialogBackend => ({
   name: "powershell",
   program,
   async approve(req, timeoutMs) {
-    const { ok, killed, out } = await run(program, psArgs(powershellApprovalScript(req, timeoutMs)), timeoutMs + 15_000);
+    const { ok, killed, out } = await run(program, psArgs(powershellApprovalScript(req, timeoutMs)), timeoutMs + 15_000, scrub ? "windows-ps" : undefined);
     if (killed || !ok) return "timeout";
     if (out === "once") return "once";
     if (out === "session" && req.ttlLabel) return "session";
@@ -373,7 +396,7 @@ const makePowershellBackend = (program: string): DialogBackend => ({
     return "deny";
   },
   async enterSecret(req, timeoutMs) {
-    const { ok, killed, out } = await run(program, psArgs(powershellSecretScript(req, timeoutMs)), timeoutMs + 15_000);
+    const { ok, killed, out } = await run(program, psArgs(powershellSecretScript(req, timeoutMs)), timeoutMs + 15_000, scrub ? "windows-ps" : undefined);
     // run() trims; a secret's own surrounding whitespace is not something a
     // pasted API key carries.
     if (killed || !ok || !out) return { value: null, cancelled: true };
@@ -426,22 +449,23 @@ export function detectBackend(opts: DialogEnv): DialogBackend | null {
   if (env.HUSH_NO_DIALOG === "1") return null;
 
   const resolve = opts.resolveProgram ?? systemProgram;
+  const scrub = !opts.resolveProgram;
   const plat = opts.platform();
   if (plat === "darwin") {
     const program = resolve("osascript");
-    return program ? makeOsascriptBackend(program, opts.reRaiseMs) : null;
+    return program ? makeOsascriptBackend(program, opts.reRaiseMs, scrub) : null;
   }
   if (plat === "linux") {
     if (!(env.DISPLAY || env.WAYLAND_DISPLAY)) return null;
     const zenity = resolve("zenity");
-    if (zenity) return makeZenityBackend(zenity);
+    if (zenity) return makeZenityBackend(zenity, scrub);
     const kdialog = resolve("kdialog");
-    if (kdialog) return makeKdialogBackend(kdialog);
+    if (kdialog) return makeKdialogBackend(kdialog, scrub);
     return null;
   }
   if (plat === "win32") {
     const ps = resolve("powershell");
-    return ps ? makePowershellBackend(ps) : null;
+    return ps ? makePowershellBackend(ps, scrub) : null;
   }
   return null;
 }

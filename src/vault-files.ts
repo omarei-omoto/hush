@@ -200,7 +200,7 @@ export function slugifyEnv(label: string): string {
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
+    .replace(/^-|-$/g, "")
     .slice(0, 48);
   // "..." and "" are both refused by assertScopeName, and neither makes a
   // useful name, so fall back rather than hand back something that will throw.
@@ -744,7 +744,7 @@ function lockAbandoned(lockPath: string, st: { mtimeMs: number }): boolean {
     // Not written yet (open "wx" creates it empty, fills it a moment later), or
     // an older hush's: only the clock can say.
   }
-  if (owner && typeof owner.pid === "number" && owner.host === hostname()) {
+  if (owner && typeof owner.pid === "number" && Number.isInteger(owner.pid) && owner.pid > 0 && owner.host === hostname()) {
     try {
       process.kill(owner.pid, 0);
       return false; // alive — however long it takes, a touch prompt included
@@ -761,7 +761,16 @@ function lockAbandoned(lockPath: string, st: { mtimeMs: number }): boolean {
  * a different file — someone's live lock that replaced it in between — goes
  * straight back. Unlinking by name could delete that live lock instead.
  */
-function removeLockIf(lockPath: string, expect: (moved: string) => boolean): void {
+function removeLockIf(lockPath: string, expect: (moved: string) => boolean, preCheck?: () => boolean): void {
+  // Check ownership before moving the lock out of the way so a timed-out or
+  // racing caller never momentarily removes a live holder's lock file.
+  if (preCheck) {
+    try {
+      if (!preCheck()) return;
+    } catch {
+      return;
+    }
+  }
   const aside = `${lockPath}.${process.pid}.${randomBytes(4).toString("hex")}.gone`;
   try {
     renameSync(lockPath, aside);
@@ -798,15 +807,25 @@ export function withVaultLock<T>(vaultPath: string, fn: () => T, timeoutMs = loc
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      let st: { mtimeMs: number; ino: number };
+      let st: { mtimeMs: number; ino: number; isFile: () => boolean };
       try {
-        st = statSync(lockPath);
+        // lstatSync rather than statSync: a committed dangling symlink at
+        // `.hush/vault.json.lock` makes openSync("wx") throw EEXIST while
+        // statSync throws ENOENT — looping forever at 100% CPU.
+        st = lstatSync(lockPath);
       } catch {
         continue; // the lock vanished; race for it again
       }
+      if (!st.isFile()) {
+        throw new ValidationError(`Vault lock path (${lockPath}) is not a regular file (a link or directory). Remove it and try again.`);
+      }
       if (lockAbandoned(lockPath, st)) {
-        // Only the lock that was judged: compared by inode once it is aside.
-        removeLockIf(lockPath, (moved) => statSync(moved).ino === st.ino);
+        // Only the lock that was judged: compared by inode before and after moving aside.
+        removeLockIf(
+          lockPath,
+          (moved) => lstatSync(moved).ino === st.ino,
+          () => lstatSync(lockPath).ino === st.ino,
+        );
         continue;
       }
       if (Date.now() > deadline) {
@@ -829,7 +848,11 @@ export function withVaultLock<T>(vaultPath: string, fn: () => T, timeoutMs = loc
     }
     // Only this process's own lock: if it was taken over meanwhile, the
     // new holder's lock is not this process's to delete.
-    removeLockIf(lockPath, (moved) => readFileSync(moved, "utf8") === token);
+    removeLockIf(
+      lockPath,
+      (moved) => readFileSync(moved, "utf8") === token,
+      () => readFileSync(lockPath, "utf8") === token,
+    );
   }
 }
 
@@ -873,6 +896,21 @@ export function assertVaultShape(data: VaultFile, path: string): void {
     bad(`the key generation is ${JSON.stringify(data.dek.generation)} rather than a positive whole number`);
   }
   if (!isObject(data.dek.wraps)) bad("the data key has no wraps");
+  const validateWraps = (wraps: Record<string, unknown>, label: string): void => {
+    for (const [fp, w] of Object.entries(wraps)) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(fp) || fp in Object.prototype) bad(`${label} has a wrap key that is not a fingerprint`);
+      if (!isObject(w)) bad(`${label} wrap for "${fp.slice(0, 12)}" is malformed`);
+      const wo = w as Record<string, unknown>;
+      if ("age" in wo) {
+        if (typeof wo.age !== "string" || !wo.age.length) bad(`${label} age wrap for "${fp.slice(0, 12)}" is malformed`);
+      } else {
+        if (typeof wo.epk !== "string" || typeof wo.iv !== "string" || typeof wo.ct !== "string" || typeof wo.tag !== "string") {
+          bad(`${label} wrap for "${fp.slice(0, 12)}" is missing required fields`);
+        }
+      }
+    }
+  };
+  validateWraps(data.dek.wraps as Record<string, unknown>, "the data key");
   if (!isObject(data.recipients)) bad("the member list is not an object");
   if (!isObject(data.envs)) bad("the environments are not an object");
   // Names are object keys all the way through hush; a reserved one (see
@@ -922,12 +960,14 @@ export function assertVaultShape(data: VaultFile, path: string): void {
       bad(`member "${fp.slice(0, 12)}" has a signing key that is not one`);
     }
     if (r.role !== undefined && r.role !== "admin" && r.role !== "member") bad(`member "${fp.slice(0, 12)}" has an unknown role`);
+    if (r.ci !== undefined && r.ci !== true && r.ci !== false) bad(`member "${fp.slice(0, 12)}" has a non-boolean ci flag`);
   }
   if (data.setKeys !== undefined) {
     if (!isObject(data.setKeys)) bad("the set keys are not an object");
     for (const [env, k] of Object.entries(data.setKeys)) {
       if (!isObject(k) || !isGeneration(k.generation) || !isObject(k.wraps)) bad(`the key of set "${env.slice(0, 40)}" is malformed`);
-      if (!data.envs[env]) bad(`set "${env.slice(0, 40)}" has a key but no values`);
+      validateWraps(k.wraps as Record<string, unknown>, `set "${env.slice(0, 40)}"`);
+      if (!Object.hasOwn(data.envs, env)) bad(`set "${env.slice(0, 40)}" has a key but no values`);
     }
   }
   if (data.signature !== undefined) {

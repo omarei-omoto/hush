@@ -26,6 +26,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { platform } from "node:os";
 import { asset } from "./assets.ts";
 import { buildSwiftHelper, helperUnchanged } from "./swift.ts";
+import { scrubbedSystemEnv } from "./platform.ts";
 
 export type BiometryMode = "off" | "preferred" | "required";
 export type BiometryResult = "ok" | "denied" | "unavailable";
@@ -110,7 +111,8 @@ export function biometryStatus(deps: BiometryDeps = {}): BiometryStatus {
   const helper = helperFor(deps);
   if (!helper.ok) return { available: false, kind: "none", reason: helper.reason };
   try {
-    const out = execFileSync(helper.path!, ["--check"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const env = deps.helperPath ? process.env : scrubbedSystemEnv("macos-helper");
+    const out = execFileSync(helper.path!, ["check"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env }).trim();
     const [can, type] = out.split(/\s+/);
     if (can !== "yes") return { available: false, kind: "none", reason: "no fingerprint enrolled" };
     return { available: true, kind: type === "2" ? "Face ID" : "Touch ID" };
@@ -131,8 +133,9 @@ export function authenticate(
   const helper = helperFor(deps);
   if (!helper.ok) return Promise.resolve("unavailable");
 
+  const env = deps.helperPath ? process.env : scrubbedSystemEnv("macos-helper");
   return new Promise((res) => {
-    execFile(helper.path!, [reason], { timeout: timeoutMs }, (err) => {
+    execFile(helper.path!, ["auth", reason], { timeout: timeoutMs, env }, (err) => {
       if (!err) return res("ok");
       const code = (err as NodeJS.ErrnoException & { code?: number }).code;
       res(code === 2 ? "unavailable" : "denied");

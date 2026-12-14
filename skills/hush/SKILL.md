@@ -11,13 +11,13 @@ and there is no flag that changes it.
 
 ## If the project is not set up yet
 
-Run `hush doctor`, or just try the task: if hush answers "this folder isn't set
-up", stop and tell the user to run **`hush start`**. It is a short guided
-conversation that finds their keys, gets them in and asks the one question about
-whether you will be near them. Do not try to set a project up on their behalf:
-the questions are theirs to answer, and the keys belong in their hands.
+Call `hush_setup_status` (or tell the user they can run **`hush start`** in
+their terminal). Follow `hush_setup_status` step by step: run `auto` steps, ask
+the user in chat for `choice` steps, and for `person` steps run the command and
+wait while the user answers on their own screen — never answer for them, never
+add `--yes`, and never touch a `.env` file directly.
 
-Once they say it is done, `hush_list_sets` will show what arrived.
+Once setup is done, `hush_list_sets` will show what arrived.
 
 ## The one rule
 

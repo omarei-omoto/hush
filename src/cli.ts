@@ -33,7 +33,7 @@ import { cmdBiometry, cmdLevel, cmdSecure } from "./commands/secure.ts";
 import { cmdVerify } from "./commands/verify.ts";
 import { cmdAudit } from "./commands/audit.ts";
 import { cmdAge } from "./commands/age.ts";
-import { cmdHook, cmdRoot } from "./commands/hook.ts";
+import { cmdHook, cmdHookEnv, cmdRoot } from "./commands/hook.ts";
 import { cmdDoctor } from "./commands/doctor.ts";
 import { cmdMerge, cmdMergeDriver } from "./commands/merge.ts";
 import { cmdCi } from "./commands/ci.ts";
@@ -43,8 +43,15 @@ import { cmdServe } from "./commands/serve.ts";
 import { cmdLease } from "./commands/lease.ts";
 import { cmdTailnet } from "./commands/tailnet.ts";
 import { cmdSetup } from "./commands/setup.ts";
+import { cmdCompletion } from "./commands/completion.ts";
+import { cmdStatus } from "./commands/status.ts";
+import { cmdSchema } from "./commands/schema.ts";
+import { cmdDiff, cmdDiffDriver } from "./commands/diff.ts";
+import { cmdRotateSecret } from "./commands/rotate-secret.ts";
+import { cmdGitHook } from "./commands/git-hook.ts";
 import { bold, cyan, die, dim, out, red } from "./cli/output.ts";
 import { FULL_HELP, SHORT_HELP } from "./cli/help.ts";
+import { booleanFlagsFor, renderCommandHelp, suggestCommand } from "./cli/spec.ts";
 import { onPath } from "./cli/programs.ts";
 
 // --------------------------------------------------------------------- main
@@ -86,8 +93,16 @@ const COMMANDS: Record<string, (a: Args) => Promise<void>> = {
   secure: cmdSecure,
   age: cmdAge,
   hook: cmdHook,
+  "hook-env": cmdHookEnv,
   root: cmdRoot,
   doctor: cmdDoctor,
+  status: cmdStatus,
+  schema: cmdSchema,
+  diff: cmdDiff,
+  "diff-driver": cmdDiffDriver,
+  "rotate-secret": cmdRotateSecret,
+  "git-hook": cmdGitHook,
+  completion: cmdCompletion,
   merge: cmdMerge,
   ci: cmdCi,
   exposed: cmdExposed,
@@ -171,15 +186,37 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "help") {
-    process.stdout.write(argv[1] === "--all" ? FULL_HELP : SHORT_HELP);
+    const topic = argv[1];
+    if (topic === "--all") {
+      process.stdout.write(FULL_HELP);
+      return;
+    }
+    if (topic && !topic.startsWith("-")) {
+      const specific = renderCommandHelp(topic);
+      if (specific) {
+        process.stdout.write(specific);
+        return;
+      }
+    }
+    process.stdout.write(SHORT_HELP);
     return;
   }
   if (command === "--version" || command === "-v" || command === "version") {
     return out(VERSION);
   }
-  if (command === "mcp") return serveMcp();
+  if (command === "mcp") {
+    if (argv[1] === "--help" || argv[1] === "-h") {
+      process.stdout.write(renderCommandHelp("mcp") ?? SHORT_HELP);
+      return;
+    }
+    return serveMcp();
+  }
   if (command === "ui") {
-    const a = parseArgs(argv.slice(1));
+    const a = parseArgs(argv.slice(1), booleanFlagsFor("ui"));
+    if (bool(a, "help") || bool(a, "h")) {
+      process.stdout.write(renderCommandHelp("ui") ?? SHORT_HELP);
+      return;
+    }
     const namedUi = str(a, "vault");
     if (namedUi) process.env.HUSH_VAULT = /[/\\]/.test(namedUi) ? resolvePath(namedUi) : namedVaultPath(namedUi);
     const portRaw = str(a, "port");
@@ -193,7 +230,14 @@ async function main(): Promise<void> {
 
   const handler = COMMANDS[command];
   if (handler) {
-    const parsed = parseArgs(argv.slice(1));
+    const parsed = parseArgs(argv.slice(1), booleanFlagsFor(command));
+    if ((bool(parsed, "help") || bool(parsed, "h")) && !parsed.rest.length) {
+      const specific = renderCommandHelp(command);
+      if (specific) {
+        process.stdout.write(specific);
+        return;
+      }
+    }
     // `--vault personal` targets a named vault in ~/.hush/vaults, from anywhere.
     const named = str(parsed, "vault");
     if (named) process.env.HUSH_VAULT = /[/\\]/.test(named) ? resolvePath(named) : namedVaultPath(named);
@@ -209,7 +253,8 @@ async function main(): Promise<void> {
     return runPassThrough(argv);
   }
 
-  die(`Unknown command: ${command}`, "Run `hush help`.");
+  const hint = suggestCommand(command, [...Object.keys(COMMANDS), "mcp", "ui", "help", "version"]);
+  die(`Unknown command: ${command}`, hint ? `Did you mean \`hush ${hint}\`? Run \`hush help\` for commands.` : "Run `hush help`.");
 }
 
 main().catch((e) => {

@@ -1,9 +1,10 @@
 # Hardware-backed unlock: what's shipped, what's next, what to skip
 
-Short version: **Touch ID is shipped. The age bridge is shipped, which is how
-YubiKey / Secure Enclave / TPM get in without hush containing a single hardware
-integration. A first-party Secure Enclave implementation would need $99 and is
-therefore not worth building.**
+Short version: **Touch ID (macOS), Windows Hello (Windows), first-party macOS
+Secure Enclave keys (via CryptoKit — no Apple Developer ID or \$99 required),
+zero-app phone & cross-Mac WebAuthn passkeys (iPhone Face ID, Android
+Fingerprint, other-Mac Touch ID), and the `age` hardware plugin bridge are all
+shipped.**
 
 ## The distinction that decides everything
 

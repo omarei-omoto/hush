@@ -12,7 +12,7 @@ export interface Args {
   flags: Record<string, string | boolean | string[]>;
 }
 
-export function parseArgs(argv: string[]): Args {
+export function parseArgs(argv: string[], boolFlags?: ReadonlySet<string>): Args {
   const _: string[] = [];
   // No prototype: a flag is whatever was typed after "--", and `--__proto__`
   // must be a flag like any other rather than a way to reach Object.prototype.
@@ -39,7 +39,7 @@ export function parseArgs(argv: string[]): Args {
       } else {
         const name = a.slice(2);
         const next = argv[i + 1];
-        if (next && !next.startsWith("-")) {
+        if (!boolFlags?.has(name) && next && !next.startsWith("-")) {
           put(name, next);
           i++;
         } else {

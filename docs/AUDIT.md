@@ -506,3 +506,22 @@ created, so the cleanup never runs and a test built on one of those passes
 without exercising anything. The test that does work makes the destination
 immutable with `chflags`, so the temp file is written and fsynced and only then
 is the rename refused.
+
+### Seventeenth pass — full security hardening, post-quantum hush/v4 & WebAuthn approvals
+
+A full end-to-end audit across cryptography, vault/merge integrity, agent/MCP/CLI
+policy enforcement, broker/relay/Tailnet protocols, and release/CI pipelines
+landed the following fixes and upgrades (verified in
+`test/hardening-core.test.ts`, `test/hardening-surface.test.ts`,
+`test/pq-conformance.test.ts`, `test/webauthn.test.ts`, and
+`test/dx-features.test.ts`):
+
+| Area | Hardening / Capability |
+|---|---|
+| Core crypto & vault | Strict JSON duplicate-key & prototype-pollution rejection (`parseJson`), base64url canonical validation, low-order X25519 & P-256 curve checks, atomic `fsync` writes + exclusive locks, `security -i` hex stdin for macOS Keychain |
+| Merge & rollback | Admin-signed header enforcement across merges, `v4 → v3 → v2` downgrade refusal, rollback detection per vault & set key |
+| Post-quantum (`hush/v4`) | Zero-dependency FIPS 203 `ML-KEM-768` + IETF X-Wing hybrid KEM (`ML-KEM-768 + X25519`) verified against OpenSSL 3.6 native `ml-kem-768`; `hush/v4` signs `onlyIn`/`project` folder restrictions inside the admin header |
+| Agent, MCP & UI | Moved `.env.schema` validation and `planPush` value checks after `requestApproval()` (closing pre-approval value oracles), enforced `denyKeys` everywhere, added Windows LOLBins & path-spoofing blocks to `denyCommands`/`allowCommands`, gated `/api/team` and policy-weakening `/api/policy` behind approvals, fixed IPv6 `[::1]` Host checks and bounded `O_NOFOLLOW` file reads |
+| Broker, Relay & CI | Moved broker device store out of repo to `~/.hush/broker/`, added Ed25519 broker lease signatures & client pinning, enforced `noCache` on relay listeners (fixing biometric deadlock), bounded relay total memory (64 MB), required `HUSH_REQUIRE_ATTESTATION=1` in installers & `action.yml`, hardened release workflow with `persist-credentials: false` and Apple cert `trap` cleanup |
+| Remote biometry | Added zero-app WebAuthn/Passkey PWA (`/approve`) verifying hardware P-256 ES256 assertions (`UP=1, UV=1`, origin, `rpIdHash`, single-use challenge binding, monotonic `signCount`) plus Linux Secret Service (`secret-tool`) and Windows Hello (`UserConsentVerifier`) |
+

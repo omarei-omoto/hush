@@ -36,22 +36,42 @@ const identityFile = (): string => join(hushHome(), "identity");
 const pqIdentityFile = (): string => join(hushHome(), "pq-identity");
 const KEYCHAIN_SERVICE = "hush-identity";
 
+/** /usr/bin/secret-tool or /bin/secret-tool, only if root-owned and a D-Bus session exists. */
+function trustedSecretTool(): string | null {
+  if (platform() !== "linux" || !process.env.DBUS_SESSION_BUS_ADDRESS) return null;
+  for (const p of ["/usr/bin/secret-tool", "/bin/secret-tool"]) {
+    try {
+      const st = statSync(p);
+      if (st.isFile() && st.uid === 0 && (st.mode & 0o022) === 0) return p;
+    } catch { /* not here */ }
+  }
+  return null;
+}
+
 /**
  * HUSH_NO_KEYCHAIN=1 keeps the key in a file instead of the OS keychain — for
- * Linux, CI images, and anyone who would rather manage the file themselves. It
- * is also the seam that lets the migration's failure path be tested, which
- * matters because that path is the only one in hush that can destroy a key.
+ * CI images, headless servers, and anyone who would rather manage the file
+ * themselves. It is also the seam that lets the migration's failure path be
+ * tested, which matters because that path is the only one in hush that can
+ * destroy a key.
  */
 const keychainUsable = (): boolean =>
-  (platform() === "darwin" || platform() === "win32") && process.env.HUSH_NO_KEYCHAIN !== "1";
+  process.env.HUSH_NO_KEYCHAIN !== "1" &&
+  (platform() === "darwin" || platform() === "win32" || (platform() === "linux" && Boolean(trustedSecretTool())));
 
 /** What the secure store is called here, for `hush doctor` and the ladder. */
 export const storeLabel = (): string =>
-  platform() === "win32" ? "Windows DPAPI" : platform() === "darwin" ? "macOS Keychain" : "OS keychain";
+  platform() === "win32"
+    ? "Windows DPAPI"
+    : platform() === "darwin"
+      ? "macOS Keychain"
+      : platform() === "linux" && trustedSecretTool()
+        ? "Linux Secret Service"
+        : "OS keychain";
 
 /** Whether an identity's source is the OS's secure store rather than a loose file. */
 export const isSecureStore = (source: string | undefined): boolean =>
-  source === "macOS Keychain" || source === "Windows DPAPI";
+  source === "macOS Keychain" || source === "Windows DPAPI" || source === "Linux Secret Service";
 
 // ------------------------------------------------------------ Windows DPAPI
 //
@@ -122,9 +142,40 @@ function trustedSecurity(): string | null {
 
 const SAFE_KEYCHAIN_ACCOUNT = /^[A-Za-z0-9_.-]{1,64}$/;
 
+function secretToolGet(account: string): string | null {
+  const tool = trustedSecretTool();
+  if (!tool || !SAFE_KEYCHAIN_ACCOUNT.test(account)) return null;
+  try {
+    const out = execFileSync(tool, ["lookup", "service", KEYCHAIN_SERVICE, "account", account], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+function secretToolSet(account: string, secret: string): boolean {
+  const tool = trustedSecretTool();
+  if (!tool || !SAFE_KEYCHAIN_ACCOUNT.test(account)) return false;
+  try {
+    const r = spawnSync(
+      tool,
+      ["store", `--label=hush identity (${account})`, "service", KEYCHAIN_SERVICE, "account", account],
+      { input: secret, encoding: "utf8", stdio: ["pipe", "ignore", "pipe"] },
+    );
+    if (r.status !== 0) return false;
+    return secretToolGet(account) === secret;
+  } catch {
+    return false;
+  }
+}
+
 function keychainGet(account: string): string | null {
   if (!keychainUsable()) return null;
   if (platform() === "win32") return dpapiGet(account);
+  if (platform() === "linux") return secretToolGet(account);
   const sec = trustedSecurity();
   if (!sec || !SAFE_KEYCHAIN_ACCOUNT.test(account)) return null;
   try {
@@ -141,6 +192,7 @@ function keychainGet(account: string): string | null {
 function keychainSet(account: string, secret: string): boolean {
   if (!keychainUsable()) return false;
   if (platform() === "win32") return dpapiSet(account, secret);
+  if (platform() === "linux") return secretToolSet(account, secret);
   const sec = trustedSecurity();
   if (!sec || !SAFE_KEYCHAIN_ACCOUNT.test(account)) return false;
   try {

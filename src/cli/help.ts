@@ -32,11 +32,12 @@ ${bold("daily")}
   hush add <file>                          save a .env-shaped file as a named set
   hush add KEY=value [KEY=value…]          save one or more values directly
   hush add <service>                       e.g. hush add fal — prompted, hidden input
-  hush import <file|-> --as <set>           bring in another tool's export (dotenv, json, 1password)
+  hush import <file|-> --as <set>           bring in another tool's export (dotenv, json, 1password, infisical, bitwarden, vault, aws)
   hush use <set> [<set>…]                  this project uses these sets, in order (later wins)
   hush use                                 show what this project uses, and where from
   hush use --not <set>                     stop using it here
-  hush run [--use <set>…] -- <cmd>         run with them injected, output redacted
+  hush run [--use <set>…] [--only KEY] [--exclude KEY] [--only-sets] -- <cmd>
+                                           run with them injected, output redacted
   hush run --materialize KEY -- <cmd>      write that secret to a file; the child gets the path
   ${dim("(pass-through: npm run dev, python app.py, … run the same way)")}
   ${dim("(in a folder that isn't set up yet, hush asks which of your sets it should use)")}
@@ -51,6 +52,7 @@ ${bold("daily")}
   hush ls [<set>]                          library, project, what is used — or one set's keys
   hush ls [<set>] --age                    how long since each value was replaced, oldest first
   hush exposed                             values someone removed could still use, and where to replace them
+  hush rotate-secret <KEY> [--push]        guided rotation: provider URL, save new value, re-push to hosts
   hush rm <KEY> [--from <set>]             remove a key
   hush rm <set> [--yes]                    remove a whole set
   hush ui                                  open the local app to manage everything
@@ -78,37 +80,45 @@ ${bold("sharing")}
   hush team sign                sign this vault (admins only change who can read it)
   hush team verify <name>       a safety number to compare over a call
   hush ci create <name> --sets a,b    a CI identity that reads only those sets
-  hush id [--create]            show or create this machine's key
-  hush id --enclave             make a key in this Mac's Secure Enclave (Touch ID per use)
+  hush id [--create|--pq|--enclave]        show or create this machine's key (X25519, post-quantum X-Wing, or Secure Enclave)
   hush link <vault> [--env e]   point this repo at a vault you already have
+  hush diff [ref]               structural, zero-value diff of .hush/vault.json against git
+  hush diff-driver --install    install readable git diff driver for .hush/vault.json
   hush merge-driver --install   merge vault.json key by key in this clone's git merges
   hush merge [status|pick]      finish a git merge that stopped on the vault; choose per key
 
 ${bold("hardening")}
   hush level                    where you are on the security ladder
-  hush secure                   climb the next rung
+  hush status [--json]          unified posture, post-quantum status, approvers, and doctor summary
+  hush secure [--pq]            climb the next rung (or upgrade vault to post-quantum hush/v4 X-Wing)
   hush secure approval --for 30m  ask before anything uses a key; 30m is how long an "Allow" lasts
   hush secure approval --off    stop asking in this project, on this machine (asks you first)
-  hush biometry [setup|test]    gate approvals behind Touch ID
+  hush biometry [setup|test]    gate approvals behind Touch ID / Windows Hello
   hush age                      use a YubiKey / Secure Enclave / TPM via age
+  hush approvals pair --phone   pair an iPhone (Face ID), Android (Fingerprint), or other Mac (Touch ID) passkey
   hush approvals pair --relay <url>   no one at this machine? send its approvals to your laptop
   hush approvals accept <code>  (on the laptop) approve for the machine that showed the code
-  hush approvals listen         (on the laptop) answer them with a dialog or Touch ID
+  hush approvals listen [--web] [--install|--uninstall]
+                                answer approvals with dialogs, Touch ID, or paired phone passkey
   hush approvals [ls|rm <name>] what is paired with this machine
   hush relay serve              run a relay (it only ever sees sealed messages)
   hush verify                   check the vault decrypts and has not been rolled back
   hush audit [verify]           what hush did here; verify checks nothing was edited out
   hush rotate                   new vault key, same values
+  hush git-hook --install|check pre-commit guard blocking staged plaintext .env files & broken vaults
 
 ${bold("agents")}
   hush install-mcp              register hush with your coding agent
   hush install-skill            teach the agent the rules (--global for all projects)
 
 ${bold("other")}
-  hush init [name]               create a vault here (.hush/vault.json — commit it)
-  hush doctor [--json]           check this machine's setup (--json: the same checks, for a script)
+  hush init [name] [--pq]        create a vault here (.hush/vault.json — commit it)
+  hush schema init|check         generate or validate .env.schema (rules only, never values)
+  hush doctor [--json] [--strict] check this machine's setup (--strict exits non-zero on warnings)
   hush setup [--json]            what is set up and what is next (--json: for a coding agent)
+  hush completion <zsh|bash|fish|pwsh|nu>  generate shell tab-completions
   hush hook <zsh|bash|fish|powershell|nu>  auto-load on cd (least safe; unloads on leave)
+  hush hook-env <shell>          single-spawn payload used internally by hush hook
   hush export [--out .env]       write plaintext out (last resort)
   hush get <KEY>                 reveal one value (asks first)
   hush scan [dir]                what does this codebase need, and is it in the vault?

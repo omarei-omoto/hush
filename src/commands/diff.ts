@@ -134,8 +134,13 @@ export async function cmdDiffDriver(a: Args): Promise<void> {
 
   const file = a._[0];
   if (!file) die("Usage: hush diff-driver --install   or   hush diff-driver <vault.json>");
-  if (!existsSync(file)) die(`No such file: ${file}`);
-  process.stdout.write(formatVaultForDiff(readFileSync(file, "utf8")));
+  let raw: string;
+  try {
+    raw = readFileSync(file, "utf8");
+  } catch (e) {
+    die(`Could not read ${file}: ${(e as Error).message}`);
+  }
+  process.stdout.write(formatVaultForDiff(raw));
 }
 
 export async function cmdDiff(a: Args): Promise<void> {

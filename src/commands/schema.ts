@@ -2,7 +2,7 @@
  * `hush schema init | check` — generate or validate `.env.schema` from codebase
  * references and vault key names (never reads or decrypts secret values).
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseSchema } from "../schema.ts";
 import { scanRepo } from "../scan.ts";
@@ -54,16 +54,18 @@ export async function cmdSchema(a: Args): Promise<void> {
   const outPath = str(a, "out") ?? join(loose.root, ".env.schema");
 
   if (sub === "check") {
-    if (!existsSync(outPath)) die(`No schema file at ${outPath}.`, "Create one with: hush schema init");
-    const rules = parseSchema(readFileSync(outPath, "utf8"), outPath);
+    let text: string;
+    try {
+      text = readFileSync(outPath, "utf8");
+    } catch {
+      die(`No schema file at ${outPath}.`, "Create one with: hush schema init");
+    }
+    const rules = parseSchema(text, outPath);
     info(`${green("✓")} ${bold(outPath)} is valid (${rules.length} rule${rules.length === 1 ? "" : "s"})`);
     return;
   }
 
   if (sub === "init") {
-    if (existsSync(outPath) && !bool(a, "force")) {
-      die(`${outPath} already exists.`, "Pass --force to overwrite it, or run `hush schema check`.");
-    }
     const keys = new Set<string>();
     // 1. Referenced in code
     try {
@@ -90,7 +92,14 @@ export async function cmdSchema(a: Args): Promise<void> {
     const content = renderStarterSchema([...keys]);
     // Validate our own output before writing.
     parseSchema(content, outPath);
-    writeFileSync(outPath, content, "utf8");
+    try {
+      writeFileSync(outPath, content, { encoding: "utf8", flag: bool(a, "force") ? "w" : "wx" });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+        die(`${outPath} already exists.`, "Pass --force to overwrite it, or run `hush schema check`.");
+      }
+      throw e;
+    }
     info(`${green("✓")} wrote ${bold(outPath)} with ${keys.size} key rule(s)`);
     info(dim("  Safe to commit. hush validates injected values against it automatically on every run."));
     return;

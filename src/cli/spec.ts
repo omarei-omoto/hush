@@ -497,7 +497,7 @@ compdef _hush hush
   if (shell === "fish") {
     const lines = ["# hush fish completion — hush completion fish | source"];
     for (const c of commands) {
-      const desc = COMMAND_SPECS[c].summary.replace(/'/g, "\\'");
+      const desc = COMMAND_SPECS[c].summary.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
       lines.push(`complete -c hush -n '__fish_use_subcommand' -a '${c}' -d '${desc}'`);
       for (const s of COMMAND_SPECS[c].subcommands ?? []) {
         lines.push(`complete -c hush -n '__fish_seen_subcommand_from ${c}' -a '${s}'`);

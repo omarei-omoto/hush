@@ -8,7 +8,7 @@
  * back, and only then rewrites the server entry to start through `hush run`.
  * A file that changed in between is left alone.
  */
-import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { type Args, bool, parseArgs } from "../cli/args.ts";
 import { ctxLoose } from "../cli/context.ts";
@@ -43,12 +43,16 @@ const tilde = (p: string): string => {
 
 const MAX_AGENT_CONFIG_BYTES = 2 * 1024 * 1024;
 function readIf(path: string): string | null {
+  let fd: number | null = null;
   try {
-    const st = lstatSync(path, { throwIfNoEntry: false });
-    if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_AGENT_CONFIG_BYTES) return null;
-    return readFileSync(path, "utf8");
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_AGENT_CONFIG_BYTES) return null;
+    return readFileSync(fd, "utf8");
   } catch {
     return null;
+  } finally {
+    if (fd !== null) closeSync(fd);
   }
 }
 

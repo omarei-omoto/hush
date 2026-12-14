@@ -25,7 +25,7 @@
  * Heroku, Expo EAS, Deno Deploy, …) are deliberately absent: an argument is
  * on the command line, in the process list and in an agent's transcript.
  */
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface HostOptions {
@@ -125,12 +125,16 @@ const first = (...rules: (string | null)[]): string | null => rules.find((r) => 
 
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const read = (path: string): string | null => {
+  let fd: number | null = null;
   try {
-    const st = lstatSync(path, { throwIfNoEntry: false });
-    if (!st || !st.isFile() || st.size > MAX_CONFIG_BYTES) return null;
-    return readFileSync(path, "utf8");
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_CONFIG_BYTES) return null;
+    return readFileSync(fd, "utf8");
   } catch {
     return null;
+  } finally {
+    if (fd !== null) closeSync(fd);
   }
 };
 

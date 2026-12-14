@@ -283,9 +283,10 @@ export class WebAuthnHub {
     if (!devices.length) {
       return Promise.resolve({ decision: "deny", via: "none", note: "no paired phone/WebAuthn approver" });
     }
+    const boundedMs = Math.min(Math.max(1000, Number.isFinite(timeoutMs) ? timeoutMs : 120_000), 600_000);
     const id = randomBytes(16).toString("hex");
     const nonce = randomBytes(32).toString("base64url");
-    const expires = Date.now() + Math.max(1000, timeoutMs);
+    const expires = Date.now() + boundedMs;
     const challenges: { once: string; session?: string } = {
       once: approvalChallenge({
         id,
@@ -325,7 +326,7 @@ export class WebAuthnHub {
       };
       const timer = setTimeout(() => {
         finish({ decision: "timeout", via: "none", note: "timed out waiting for phone/WebAuthn approval" });
-      }, Math.max(1000, timeoutMs));
+      }, boundedMs);
       timer.unref?.();
 
       const item: PendingApproval = {

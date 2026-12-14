@@ -636,10 +636,20 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
             : ctx.defaultEnv;
 
       // Policy first, capability second. The other order meant that on any host
-      // without native dialogs a set the policy forbids was never refused.
+      // without native dialogs a set or key the policy forbids was never refused.
       // Worse, the fallback message handed the agent the exact command to run
-      // in the terminal to get the forbidden set anyway.
+      // in the terminal to get the forbidden set or key anyway.
       checkScopes(ctx.policy, [set]);
+
+      const vars: string[] = service
+        ? (knownVars(service).length ? knownVars(service) : args.key ? [String(args.key)] : [])
+        : args.key
+          ? [String(args.key)]
+          : [];
+      const deniedVar = vars.find((v) => ctx.policy.denyKeys.includes(v));
+      if (deniedVar) {
+        return errText(`Policy forbids agent access to "${deniedVar}".`);
+      }
 
       if (!nativeDialogsAvailable()) {
         return text(
@@ -653,19 +663,10 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
         );
       }
 
-      const vars: string[] = service
-        ? (knownVars(service).length ? knownVars(service) : args.key ? [String(args.key)] : [])
-        : args.key
-          ? [String(args.key)]
-          : [];
       if (!vars.length) {
         return errText(
           `Don't know which variables "${service ?? "that"}" needs. Pass key explicitly, e.g. key: "MYAPI_TOKEN".`,
         );
-      }
-      const deniedVar = vars.find((v) => ctx.policy.denyKeys.includes(v));
-      if (deniedVar) {
-        return errText(`Policy forbids agent access to "${deniedVar}".`);
       }
 
       let target: { vault: Vault; save: () => void; label: string };

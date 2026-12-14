@@ -158,12 +158,12 @@ describe("Importers (#3-#6) & provider rotation links (#9)", () => {
   });
 
   test("expanded provider catalog returns rotation URLs for new providers", () => {
-    assert.match(rotationUrl("POSTMARK_SERVER_TOKEN") ?? "", /postmarkapp\.com/);
-    assert.match(rotationUrl("SENTRY_AUTH_TOKEN") ?? "", /sentry\.io/);
-    assert.match(rotationUrl("NEON_API_KEY") ?? "", /neon\.tech/);
-    assert.match(rotationUrl("FLY_API_TOKEN") ?? "", /fly\.io/);
-    assert.match(rotationUrl("CLERK_SECRET_KEY") ?? "", /clerk\.com/);
-    assert.match(rotationUrl("NPM_TOKEN") ?? "", /npmjs\.com/);
+    assert.equal(new URL(rotationUrl("POSTMARK_SERVER_TOKEN")!).hostname, "account.postmarkapp.com");
+    assert.equal(new URL(rotationUrl("SENTRY_AUTH_TOKEN")!).hostname, "sentry.io");
+    assert.equal(new URL(rotationUrl("NEON_API_KEY")!).hostname, "console.neon.tech");
+    assert.equal(new URL(rotationUrl("FLY_API_TOKEN")!).hostname, "fly.io");
+    assert.equal(new URL(rotationUrl("CLERK_SECRET_KEY")!).hostname, "dashboard.clerk.com");
+    assert.equal(new URL(rotationUrl("NPM_TOKEN")!).hostname, "www.npmjs.com");
   });
 
   test("biometry ensureHelper gives helpful Linux passkey guidance", () => {
@@ -261,7 +261,7 @@ describe("Beyond-Varlock DX workflows", () => {
       input: "new_rotated_token_value\n",
     });
     assert.equal(rot.status, 0, rot.stderr);
-    assert.match(rot.stdout + rot.stderr, /sentry\.io/);
+    assert.ok((rot.stdout + rot.stderr).includes("https://sentry.io/settings/account/api/auth-tokens/"));
 
     // status --json returns structured summary
     const st = runCli(["status", "--json"], { cwd: proj, env });

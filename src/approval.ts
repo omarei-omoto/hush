@@ -28,6 +28,7 @@ import { platform } from "node:os";
 import { authenticate, biometryStatus, type BiometryMode, type BiometryResult } from "./biometry.ts";
 import { detectBackend, ttlLabel } from "./dialogs.ts";
 import { approversFor, pairedApprovers, relayApprove } from "./relay.ts";
+import { requestWebAuthnApproval, webAuthnApprovalAvailable, webAuthnHasDedicatedApprover } from "./approvals-web.ts";
 
 export type Decision = "once" | "session" | "deny" | "timeout";
 
@@ -116,7 +117,7 @@ const currentBackend = (deps: Pick<ApprovalDeps, "platform" | "resolveDialogProg
  * action is refused, so a caller about to turn approvals on should say so.
  */
 export function approvalPromptAvailable(): boolean {
-  return Boolean(currentBackend()) || biometryStatus().available || pairedApprovers().length > 0;
+  return Boolean(currentBackend()) || biometryStatus().available || webAuthnApprovalAvailable() || pairedApprovers().length > 0;
 }
 
 /**
@@ -253,7 +254,10 @@ export async function requestApproval(
   const promptSwitchedOff = process.env.HUSH_NO_DIALOG === "1";
   const biometrySwitchedOff = process.env.HUSH_BIOMETRY === "off";
 
-  // A broker request from someone with their own paired device: ask them there.
+  // A broker request from someone with their own paired phone/Mac passkey or relay device: ask them there.
+  if (req.approverFor && !req.noRelay && !biometrySwitchedOff && webAuthnHasDedicatedApprover(req.approverFor)) {
+    return viaWebAuthn(hushDir, req, code, timeoutMs);
+  }
   if (req.approverFor && !req.noRelay && approversFor(req.approverFor).some((p) => p.for?.includes(req.approverFor!))) {
     return viaRelay(hushDir, req, code, timeoutMs, mode === "required");
   }
@@ -279,6 +283,9 @@ export async function requestApproval(
     if (bio === "denied") {
       return { decision: "deny", code, cached: false, via: "biometry" };
     }
+    if (!biometrySwitchedOff && webAuthnApprovalAvailable(req.approverFor)) {
+      return viaWebAuthn(hushDir, req, code, timeoutMs);
+    }
     if (mode === "required") {
       // No fingerprint here; a paired approver's fingerprint will do.
       if (!req.noRelay && !biometrySwitchedOff && approversFor(req.approverFor).length) return viaRelay(hushDir, req, code, timeoutMs, true);
@@ -294,6 +301,9 @@ export async function requestApproval(
   }
 
   const backend = currentBackend(deps);
+  if (!backend && !promptSwitchedOff && webAuthnApprovalAvailable(req.approverFor)) {
+    return viaWebAuthn(hushDir, req, code, timeoutMs);
+  }
   if (!backend && !req.noRelay && !promptSwitchedOff && approversFor(req.approverFor).length) {
     return viaRelay(hushDir, req, code, timeoutMs, false);
   }
@@ -332,6 +342,41 @@ export async function requestApproval(
     granted.set(key, expiresAt);
   }
   return { decision, code, cached: false, via: "dialog" };
+}
+
+/**
+ * The approval, answered on a paired phone or other Mac via WebAuthn passkey
+ * (Face ID / Android Fingerprint / Touch ID, with UV=1 cryptographically checked).
+ */
+async function viaWebAuthn(
+  hushDir: string,
+  req: ApprovalRequest,
+  code: string,
+  timeoutMs: number,
+): Promise<ApprovalResult> {
+  const sessionGrant = req.sessionGrant !== false;
+  const outcome = await requestWebAuthnApproval(
+    {
+      action: req.action,
+      summary: req.summary,
+      detail: req.detail ?? [],
+      code,
+      ttlSeconds: sessionGrant ? req.ttlSeconds : null,
+      ...(req.approverFor ? { approverFor: req.approverFor } : {}),
+    },
+    timeoutMs,
+  );
+  if (!outcome) return { decision: "deny", code, cached: false, via: "none", note: "no paired phone/WebAuthn approver" };
+  if (outcome.decision === "session" && !req.noCache) {
+    granted.set(grantKey(hushDir, req.scope), Date.now() + req.ttlSeconds * 1000);
+  }
+  return {
+    decision: outcome.decision,
+    code,
+    cached: false,
+    via: outcome.via,
+    ...(outcome.note ? { note: outcome.note } : {}),
+  };
 }
 
 /**

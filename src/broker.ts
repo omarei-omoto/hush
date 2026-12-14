@@ -36,6 +36,8 @@ import { hushHome } from "./identity.ts";
 import { writeFileAtomic } from "./vault-files.ts";
 import { encodeSpk, signerFromSeed, type Signer } from "./crypto.ts";
 import { restrictToOwner } from "./platform.ts";
+import type { WebAuthnHub } from "./approvals-web.ts";
+import { webAuthnDevicesFor } from "./webauthn.ts";
 
 /** A machine allowed to take leases: its hush key, and who enrolled it. */
 export interface LeaseDevice {
@@ -118,6 +120,8 @@ export interface BrokerOptions {
   selfAddresses?: string[];
   /** This machine's own tailnet DNS name, checked after whois as belt-and-suspenders. */
   selfNode?: string;
+  /** Optional in-process WebAuthn passkey approval hub mounted strictly on `/approve*`. */
+  webAuthn?: WebAuthnHub;
 }
 
 /**
@@ -455,11 +459,29 @@ export function createBroker(o: BrokerOptions): Server {
 
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
     try {
-      // A browser on a tailnet machine could be steered here by a hostile page
-      // (DNS rebinding). Agents do not send Origin; browsers always do.
-      if (req.headers.origin) return send(res, 403, { error: "the broker does not answer browsers" });
       const url = new URL(req.url ?? "/", "http://broker");
       const route = url.pathname;
+      const isWebAuthnRoute = Boolean(o.webAuthn && (route === "/approve" || route.startsWith("/approve/")));
+      // A browser on a tailnet machine could be steered to /mcp or /lease by a
+      // hostile page (DNS rebinding). Agents do not send Origin; browsers always do.
+      // Only the opt-in WebAuthn PWA routes (`/approve*`) serve browsers, and
+      // `WebAuthnHub.handleHttp` enforces an exact same-origin check on POSTs.
+      if (!isWebAuthnRoute && req.headers.origin) return send(res, 403, { error: "the broker does not answer browsers" });
+      if (isWebAuthnRoute) {
+        const addr = plainAddress(req.socket.remoteAddress ?? "");
+        const caller = addr ? await o.whois(addr) : null;
+        if (!caller) {
+          audit(o.base.hushDir, { actor: "broker", action: "refused", reason: "not a tailnet peer", from: addr });
+          return send(res, 403, { error: "not a tailnet peer" });
+        }
+        const canApprove = admits(o.allow, caller) || webAuthnDevicesFor(caller.login, o.webAuthn!.rpId).length > 0;
+        if (!canApprove) {
+          audit(o.base.hushDir, { actor: "broker", action: "refused", reason: "not allowed on /approve", caller: callerName(caller) });
+          return send(res, 403, { error: `${callerName(caller)} is not allowed to access approvals here` });
+        }
+        await o.webAuthn!.handleHttp(req, res);
+        return;
+      }
       if (route !== "/mcp" && route !== "/lease" && route !== "/lease/enroll") return send(res, 404, { error: "not found" });
       if (req.method !== "POST") {
         res.setHeader("allow", "POST");

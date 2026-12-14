@@ -16,6 +16,7 @@
  *   ssh -R 8787:localhost:8787 server        then pair with --relay http://localhost:8787
  */
 import { createHash, randomBytes } from "node:crypto";
+import { join } from "node:path";
 import { requestApproval } from "../approval.ts";
 import { hushHome } from "../identity.ts";
 import { encodeSpk } from "../crypto.ts";
@@ -24,8 +25,13 @@ import {
   loadPeers, makeHello, openHello, pairingKeys, pairingSafetyNumber, removePeer, savePeer, type Peer,
 } from "../relay.ts";
 import { createRelayServer } from "../relay-server.ts";
-import { qrToTerminal } from "../qr.ts";
-import { tailnetName, tailnetRelayLines } from "../tailscale.ts";
+import { qrShouldInvert, qrToTerminal } from "../qr.ts";
+import { tailnetCert, tailnetIPv4, tailnetName, tailnetRelayLines } from "../tailscale.ts";
+import {
+  checkNotifyUrl, createWebAuthnServer, saveNotifyUrl, setActiveWebAuthnHub, startLocalWebAuthnBridge, WebAuthnHub,
+} from "../approvals-web.ts";
+import { loadWebAuthnDevices, removeWebAuthnDevice } from "../webauthn.ts";
+import { installApprovalsDaemon, uninstallApprovalsDaemon } from "../daemon.ts";
 import { type Args, bool, list, str } from "../cli/args.ts";
 import { bold, cyan, die, dim, green, info, red, shown, yellow } from "../cli/output.ts";
 
@@ -55,16 +61,23 @@ export async function cmdApprovals(a: Args): Promise<void> {
     const name = a._[1];
     if (!name) die("Which pairing?", "hush approvals ls shows them.");
     const gone = removePeer(name);
-    if (!gone) die(`Nothing paired called "${name}".`, "hush approvals ls shows them.");
-    return info(`${green("✓")} unpaired ${bold(shown(gone.name))} — it can no longer ${gone.kind === "approver" ? "approve for this machine" : "send requests here"}`);
+    if (gone) {
+      return info(`${green("✓")} unpaired ${bold(shown(gone.name))} — it can no longer ${gone.kind === "approver" ? "approve for this machine" : "send requests here"}`);
+    }
+    const goneWeb = removeWebAuthnDevice(name);
+    if (goneWeb) {
+      return info(`${green("✓")} unpaired passkey ${bold(shown(goneWeb.name))} (${goneWeb.rpId}) — it can no longer approve for this machine`);
+    }
+    die(`Nothing paired called "${name}".`, "hush approvals ls shows them.");
   }
   die(`Unknown: hush approvals ${sub}`, "hush approvals pair | accept | listen | ls | rm");
 }
 
 function ls(): void {
   const peers = loadPeers();
-  if (!peers.length) {
-    info(dim("Nothing paired. On a machine with no one at it:  hush approvals pair --relay <url>"));
+  const passkeys = loadWebAuthnDevices();
+  if (!peers.length && !passkeys.length) {
+    info(dim("Nothing paired. Phone / other Mac:  hush approvals pair --phone   or relay:  hush approvals pair --relay <url>"));
     return;
   }
   for (const p of peers) {
@@ -73,12 +86,108 @@ function ls(): void {
       : "sends its approvals here";
     info(`  ${bold(shown(p.name))}  ${dim(role)}  ${dim(p.relay)}  ${dim(p.spk.slice(0, 20) + "…")}`);
   }
+  for (const d of passkeys) {
+    const role = d.for?.length ? `passkey (Face ID / Touch ID / fingerprint) for ${d.for.join(", ")}` : "passkey (Face ID / Touch ID / fingerprint)";
+    info(`  ${bold(shown(d.name))}  ${dim(role)}  ${dim(d.origin)}  ${dim(d.id.slice(0, 14) + "…")}`);
+  }
+}
+
+/** Resolve host, rpId, origin, and optional Tailscale TLS cert for WebAuthn approvals. */
+function resolveWebEndpoint(a: Args): { bindHost: string; port: number; rpId: string; origin: string; tls?: { cert: string; key: string } } {
+  const port = Number(str(a, "port") ?? 8789);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) die("--port is a port number");
+  const wantNoTls = bool(a, "no-tls") || bool(a, "local");
+  const explicitHost = str(a, "host");
+  const dns = !wantNoTls && !explicitHost ? tailnetName() : null;
+  const ip = dns ? tailnetIPv4() : null;
+  if (dns && ip) {
+    const cert = tailnetCert(dns, join(hushHome(), "broker"));
+    if (!("error" in cert)) {
+      return { bindHost: ip, port, rpId: dns, origin: `https://${dns}:${port}`, tls: cert };
+    }
+    info(yellow(`  Tailscale HTTPS cert unavailable (${cert.error}) — binding locally on localhost.`));
+    info(dim("  Enable HTTPS certificates in Tailscale DNS settings for phone/cross-Mac WebAuthn over your tailnet."));
+  }
+  const bindHost = explicitHost ?? "127.0.0.1";
+  const rpId = bindHost === "127.0.0.1" || bindHost === "::1" ? "localhost" : bindHost;
+  return { bindHost, port, rpId, origin: `http://${rpId}:${port}` };
+}
+
+/** Pair a phone (iPhone Face ID / Android Fingerprint) or another Mac's Touch ID via WebAuthn. */
+async function pairPhone(a: Args): Promise<void> {
+  const forLogins = list(a, "for");
+  if (forLogins.some((l) => !/^[^\s@]+@[^\s@]+$/.test(l))) die("--for takes tailnet logins, like you@example.com.");
+  const notifyArg = str(a, "notify-url");
+  if (notifyArg) {
+    try {
+      saveNotifyUrl(checkNotifyUrl(notifyArg));
+    } catch (e) {
+      die((e as Error).message);
+    }
+  }
+  const waitSeconds = Math.min(Number(str(a, "timeout") ?? 300) || 300, 1800);
+  const ep = resolveWebEndpoint(a);
+  const hub = new WebAuthnHub({ rpId: ep.rpId, origin: ep.origin, ...(notifyArg ? { notifyUrl: notifyArg } : {}) });
+  const server = createWebAuthnServer(hub, ep.tls);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(ep.port, ep.bindHost, () => resolve());
+  });
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : ep.port;
+  const origin = `${ep.tls ? "https" : "http"}://${ep.rpId}:${actualPort}`;
+  // Re-create hub with actual ephemeral port when --port 0 was passed.
+  const activeHub = actualPort === ep.port ? hub : new WebAuthnHub({ rpId: ep.rpId, origin, ...(notifyArg ? { notifyUrl: notifyArg } : {}) });
+  if (activeHub !== hub) {
+    hub.close();
+    server.close();
+    die("Pass an explicit --port (default 8789) for phone pairing.");
+  }
+
+  const pairing = hub.createPairing({
+    defaultName: str(a, "name") ?? "My Phone",
+    forLogins,
+    ttlMs: waitSeconds * 1000,
+  });
+
+  info(bold("Open this link on your iPhone, Android phone, or other Mac to pair with biometrics:"));
+  info("");
+  info(`  ${cyan(pairing.url)}`);
+  if (!bool(a, "no-qr")) {
+    const invert = bool(a, "qr-invert") || qrShouldInvert();
+    info("");
+    info(dim(`  or scan:${invert ? " (inverted for light terminal)" : " (pass --qr-invert on a light terminal)"}`));
+    info(qrToTerminal(pairing.url, "M", 2, invert));
+  }
+  info("");
+  if (!ep.tls) {
+    info(dim("  Tip: for phones over Tailscale, enable Tailscale HTTPS certs so this serves https://<machine>.ts.net."));
+  }
+  info(dim(`  Single-use link expires in ${Math.round(waitSeconds / 60)} min. Waiting for passkey registration…`));
+
+  const ac = new AbortController();
+  process.once("SIGINT", () => ac.abort());
+  process.once("SIGTERM", () => ac.abort());
+  try {
+    const device = await hub.waitForPairing(pairing.token, ac.signal);
+    if (!device) die("Nobody finished pairing in time.", "Run hush approvals pair --phone again.");
+    info("");
+    info(`${green("✓")} paired passkey ${bold(shown(device.name))} (${device.rpId})`);
+    info(dim("  Keep approvals live with:  hush approvals listen --web  (or add --install to run in the background)"));
+    if (ep.tls) {
+      info(dim("  On a Tailnet broker (`hush serve --tailnet`), /approve is mounted automatically."));
+    }
+  } finally {
+    hub.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 /** On the requester: make a pairing code and wait for the approver to use it. */
 async function pair(a: Args): Promise<void> {
+  if (bool(a, "phone") || bool(a, "web")) return pairPhone(a);
   const relayArg = str(a, "relay");
-  if (!relayArg) die("Which relay?", "hush approvals pair --relay https://relay.example  (or run one: hush relay serve)");
+  if (!relayArg) die("Which approval channel?", "Phone / other Mac passkey:  hush approvals pair --phone\nRelay:                      hush approvals pair --relay https://relay.example");
   let relay: string;
   try {
     relay = checkRelayUrl(relayArg);
@@ -106,9 +215,10 @@ async function pair(a: Args): Promise<void> {
   info("");
   info(`  ${cyan(`hush approvals accept ${code}`)}`);
   if (!bool(a, "no-qr")) {
+    const invert = bool(a, "qr-invert") || qrShouldInvert();
     info("");
-    info(dim("  or scan:"));
-    info(qrToTerminal(code));
+    info(dim(`  or scan:${invert ? " (inverted for light terminal)" : " (pass --qr-invert on a light terminal)"}`));
+    info(qrToTerminal(code, "M", 2, invert));
   }
   info("");
   info(dim(`  The code is a secret until it is used: whoever enters it first becomes an approver for this machine.`));
@@ -188,54 +298,140 @@ async function accept(a: Args): Promise<void> {
   info(`  Keep ${cyan("hush approvals listen")} running here to answer them.`);
 }
 
-/** On the approver: answer requests with this machine's dialog or fingerprint. */
+/** On the approver: answer requests with this machine's dialog, fingerprint, or paired phone/Mac passkey. */
 async function listen(a: Args): Promise<void> {
+  if (bool(a, "uninstall")) {
+    try {
+      const res = uninstallApprovalsDaemon();
+      if (!res.removed) return info(dim(`No background approval listener installed (${res.unitPath}).`));
+      return info(`${green("✓")} uninstalled background approval listener (${res.unitPath})`);
+    } catch (e) {
+      die((e as Error).message);
+    }
+  }
+
   const bio = str(a, "biometry", "preferred");
   if (bio !== "required" && bio !== "preferred" && bio !== "off") die(`--biometry is required, preferred or off, not "${bio}"`);
+  const notifyArg = str(a, "notify-url");
+  if (notifyArg) {
+    try {
+      saveNotifyUrl(checkNotifyUrl(notifyArg));
+    } catch (e) {
+      die((e as Error).message);
+    }
+  }
+
+  const wantWeb = bool(a, "web") || bool(a, "phone") || loadWebAuthnDevices().length > 0;
+  if (bool(a, "install")) {
+    const fwd: string[] = ["--biometry", bio];
+    if (wantWeb) fwd.push("--web");
+    if (str(a, "port")) fwd.push("--port", str(a, "port")!);
+    if (str(a, "host")) fwd.push("--host", str(a, "host")!);
+    if (bool(a, "no-tls")) fwd.push("--no-tls");
+    if (notifyArg) fwd.push("--notify-url", notifyArg);
+    try {
+      const installed = installApprovalsDaemon(fwd);
+      info(`${green("✓")} installed background approval listener (${installed.manager})`);
+      info(dim(`  unit:  ${installed.unitPath}`));
+      info(dim(`  logs:  ${installed.logPath}`));
+      info(dim("  Stop and remove it anytime:  hush approvals listen --uninstall"));
+      return;
+    } catch (e) {
+      die((e as Error).message);
+    }
+  }
+
   const controller = new AbortController();
   process.once("SIGINT", () => controller.abort());
   process.once("SIGTERM", () => controller.abort());
   const requesters = loadPeers().filter((p) => p.kind === "requester");
-  if (!requesters.length) die("Nothing sends its approvals here yet.", "On the other machine: hush approvals pair --relay <url>");
-  info(`${bold("Answering approvals")} for ${requesters.map((p) => shown(p.name)).join(", ")}  ${dim("Ctrl-C to stop")}`);
+  const passkeys = loadWebAuthnDevices();
+  if (!requesters.length && !wantWeb) {
+    die(
+      "Nothing sends its approvals here yet.",
+      "Pair a phone/other Mac (hush approvals pair --phone) or a remote server (hush approvals pair --relay <url>).",
+    );
+  }
+
+  let webCleanup: (() => Promise<void>) | null = null;
+  if (wantWeb) {
+    const ep = resolveWebEndpoint(a);
+    const hub = new WebAuthnHub({
+      rpId: ep.rpId,
+      origin: ep.origin,
+      ...(notifyArg ? { notifyUrl: notifyArg } : {}),
+      onEvent: (e) => {
+        const when = new Date().toTimeString().slice(0, 8);
+        if (e.kind === "request") info(`${dim(when)}  ${bold("passkey")} asks: ${shown(e.detail, 120)}`);
+        else if (e.kind === "answered") info(`${dim(when)}  ${e.detail === "deny" ? red("denied") : green(`allowed (${e.detail})`)} ${dim(e.device ?? "")}`);
+        else info(`${dim(when)}  ${yellow("!")} ${e.detail}`);
+      },
+    });
+    const server = createWebAuthnServer(hub, ep.tls);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(ep.port, ep.bindHost, () => resolve());
+    });
+    const bridge = await startLocalWebAuthnBridge(hub);
+    setActiveWebAuthnHub(hub);
+    info(`${bold("WebAuthn approvals")}  →  ${cyan(`${ep.origin}/approve`)}  ${dim(`(${passkeys.length} paired passkey${passkeys.length === 1 ? "" : "s"})`)}`);
+    webCleanup = async () => {
+      setActiveWebAuthnHub(null);
+      hub.close();
+      await bridge.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    };
+  }
+
+  if (requesters.length) {
+    info(`${bold("Answering relay approvals")} for ${requesters.map((p) => shown(p.name)).join(", ")}  ${dim("Ctrl-C to stop")}`);
+  } else {
+    info(dim("  Local hush commands will prompt your paired phone / Mac passkey. Ctrl-C to stop."));
+  }
 
   try {
-    await listenForRequests(
-      async (r, peer) => {
-        const result = await requestApproval(hushHome(), {
-          action: r.action,
-          summary: `${shown(peer.name, 40)}: ${r.summary}`,
-          detail: [...r.detail, `from ${shown(r.host, 40)} through the relay`],
-          scope: relayGrantScope(peer, r),
-          ttlSeconds: r.ttlSeconds ?? 60,
-          sessionGrant: r.ttlSeconds !== null,
-          // Never serve from this listener's local cache: a cached hit has
-          // via="cache" (mapped to "none"), which deadlocks biometry=required
-          // requesters. Long-lived requesters already cache "session" locally.
-          noCache: true,
-          code: r.code,
-          // A request that requires a fingerprint gets one, whatever this listener prefers.
-          biometry: r.biometry ? "required" : bio,
-          timeoutMs: Math.max(1000, r.expires - Date.now()),
-          noRelay: true,
-        });
-        const decision = result.decision === "once" || result.decision === "session" ? result.decision : "deny";
-        const via = result.via === "biometry" ? "biometry" : result.via === "dialog" ? "dialog" : "none";
-        return { decision, via };
-      },
-      {
-        signal: controller.signal,
-        onEvent: (e) => {
-          const when = new Date().toTimeString().slice(0, 8);
-          if (e.kind === "request") info(`${dim(when)}  ${bold(shown(e.peer))} asks: ${shown(e.detail, 120)}`);
-          else if (e.kind === "answered") info(`${dim(when)}  ${e.detail === "deny" ? red("denied") : green(`allowed (${e.detail})`)}`);
-          else if (e.kind === "rejected") info(`${dim(when)}  ${yellow("!")} ${shown(e.peer)}: ${e.detail}`);
-          else info(`${dim(when)}  ${yellow("!")} ${shown(e.peer)}: ${e.detail} — retrying`);
+    if (requesters.length) {
+      await listenForRequests(
+        async (r, peer) => {
+          const result = await requestApproval(hushHome(), {
+            action: r.action,
+            summary: `${shown(peer.name, 40)}: ${r.summary}`,
+            detail: [...r.detail, `from ${shown(r.host, 40)} through the relay`],
+            scope: relayGrantScope(peer, r),
+            ttlSeconds: r.ttlSeconds ?? 60,
+            sessionGrant: r.ttlSeconds !== null,
+            // Never serve from this listener's local cache: a cached hit has
+            // via="cache" (mapped to "none"), which deadlocks biometry=required
+            // requesters. Long-lived requesters already cache "session" locally.
+            noCache: true,
+            code: r.code,
+            // A request that requires a fingerprint gets one, whatever this listener prefers.
+            biometry: r.biometry ? "required" : bio,
+            timeoutMs: Math.max(1000, r.expires - Date.now()),
+            noRelay: true,
+          });
+          const decision = result.decision === "once" || result.decision === "session" ? result.decision : "deny";
+          const via = result.via === "biometry" ? "biometry" : result.via === "dialog" ? "dialog" : "none";
+          return { decision, via };
         },
-      },
-    );
+        {
+          signal: controller.signal,
+          onEvent: (e) => {
+            const when = new Date().toTimeString().slice(0, 8);
+            if (e.kind === "request") info(`${dim(when)}  ${bold(shown(e.peer))} asks: ${shown(e.detail, 120)}`);
+            else if (e.kind === "answered") info(`${dim(when)}  ${e.detail === "deny" ? red("denied") : green(`allowed (${e.detail})`)}`);
+            else if (e.kind === "rejected") info(`${dim(when)}  ${yellow("!")} ${shown(e.peer)}: ${e.detail}`);
+            else info(`${dim(when)}  ${yellow("!")} ${shown(e.peer)}: ${e.detail} — retrying`);
+          },
+        },
+      );
+    } else {
+      await new Promise<void>((resolve) => controller.signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
   } catch (e) {
     die((e as Error).message);
+  } finally {
+    if (webCleanup) await webCleanup();
   }
 }
 

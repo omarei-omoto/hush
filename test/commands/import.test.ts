@@ -93,9 +93,9 @@ describe("hush import", () => {
     const p = project();
     try {
       const file = jsonFile(p, "x.json", { A: "1" });
-      const r = p.run(["import", file, "--as", "X", "--format", "vault"]);
+      const r = p.run(["import", file, "--as", "X", "--format", "bogus"]);
       assert.equal(r.code, 1, r.out);
-      assert.match(r.out, /Unknown --format "vault".*dotenv, json, 1password/s);
+      assert.match(r.out, /Unknown --format "bogus".*dotenv, json, 1password, infisical, bitwarden, vault, aws/s);
     } finally {
       p.cleanup();
     }

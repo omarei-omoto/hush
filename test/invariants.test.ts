@@ -728,14 +728,20 @@ process.exit(1);
 });
 
 describe("biometry: the platform gate", () => {
-  test("everywhere but macOS, gating reports itself unavailable rather than trying", () => {
+  test("everywhere but macOS and Windows, gating reports itself unavailable rather than trying", () => {
     // Removing this check is invisible on a mac — which is the only machine
     // this is developed on — and turns every Linux install into a swiftc error
     // in the middle of an approval.
-    for (const plat of ["linux", "win32", "freebsd", "android"]) {
+    for (const plat of ["linux", "freebsd", "android"]) {
       const r = ensureHelper(plat);
       assert.equal(r.ok, false, `${plat}: tried to compile a macOS helper`);
-      assert.match(r.reason ?? "", /macOS-only/, `${plat}: refused for the wrong reason`);
+      assert.match(r.reason ?? "", /local biometry/, `${plat}: refused for the wrong reason`);
+    }
+    // On non-Windows hosts, win32 looks for PowerShell rather than swiftc.
+    if (process.platform !== "win32") {
+      const w = ensureHelper("win32");
+      assert.equal(w.ok, false);
+      assert.match(w.reason ?? "", /PowerShell|Windows Hello/);
     }
     // And on macOS it does not refuse for that reason, so the check is not
     // simply refusing everything.

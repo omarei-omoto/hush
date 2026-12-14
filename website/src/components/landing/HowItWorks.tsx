@@ -45,7 +45,7 @@ export function HowItWorks({ mark }: { mark: string }) {
             <span className="w-11 sm:w-12" dangerouslySetInnerHTML={{ __html: mark }} />
           </div>
           <div className="text-[13px] font-semibold">hush</div>
-          <div className="-mt-2 max-w-[9rem] text-[12px] leading-tight text-muted-foreground">asks you first, on your screen</div>
+          <div className="-mt-2 max-w-[9rem] text-[12px] leading-tight text-muted-foreground">asks you first, on your screen or phone</div>
         </div>
 
         <div className="flex flex-col gap-8 sm:gap-10">
@@ -90,8 +90,8 @@ const STEPS = [
     title: "Keys live encrypted in your repo",
     body: (
       <>
-        <Code>.hush/vault.json</Code> holds ciphertext and public keys, so you commit it. Your own key never leaves your machine — on a
-        Mac it is in the Keychain.
+        <Code>.hush/vault.json</Code> holds ciphertext and public keys (classical or post-quantum <Code>hush/v4</Code>), so you commit it. Your private key never leaves your
+        machine — stored in macOS Keychain, Windows DPAPI, Linux Secret Service, or hardware.
       </>
     ),
   },
@@ -105,10 +105,10 @@ const STEPS = [
     ),
   },
   {
-    title: "You approve, on your screen",
+    title: "You approve, on your screen or phone",
     body: (
       <>
-        A native dialog, or Touch ID — never a message in the chat. The process gets the value; the transcript gets{" "}
+        Touch ID, Windows Hello, a native dialog, or a zero-app WebAuthn passkey on your iPhone, Android phone, or other Mac — never a message in chat. The process gets the value; the transcript gets{" "}
         <code className="rounded bg-ok-soft px-1 py-0.5 font-mono text-[0.88em] text-ok">[redacted:KEY]</code>.
       </>
     ),

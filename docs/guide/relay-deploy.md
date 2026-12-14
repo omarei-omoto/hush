@@ -32,7 +32,7 @@ docker run -d --name hush-relay --restart unless-stopped \
 
 Caddyfile:
 
-```caddyfile
+```txt
 relay.example.com {
     reverse_proxy 127.0.0.1:8787 {
         flush_interval -1

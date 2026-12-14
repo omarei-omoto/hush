@@ -6,10 +6,10 @@ import { CopyCommand } from "./CopyCommand";
 
 /** The ways to install, as the README gives them. */
 const WAYS = [
-  { id: "sh", label: "macOS & Linux", command: "curl -fsSL https://raw.githubusercontent.com/omarei-omoto/hush/main/scripts/install.sh | sh", note: "One file, no Node needed. Installs to ~/.local/bin without sudo." },
+  { id: "sh", label: "macOS & Linux", command: "curl -fsSL https://raw.githubusercontent.com/omarei-omoto/hush/main/scripts/install.sh | sh", note: "One file, no Node needed. Uses macOS Keychain or Linux Secret Service; installs to ~/.local/bin without sudo." },
   { id: "brew", label: "Homebrew", command: "brew install omarei-omoto/tap/hush", note: "The same single-file binary, kept up to date by brew." },
   { id: "npm", label: "npm", command: "npm install -g @omarei/hush", note: "Needs Node 22.6 or newer. Still zero runtime dependencies." },
-  { id: "ps", label: "Windows", command: "irm https://raw.githubusercontent.com/omarei-omoto/hush/main/scripts/install.ps1 | iex", note: "Windows is in beta: your key is kept with DPAPI, approvals are a native dialog.", prompt: ">" },
+  { id: "ps", label: "Windows", command: "irm https://raw.githubusercontent.com/omarei-omoto/hush/main/scripts/install.ps1 | iex", note: "Your key is kept with DPAPI; approvals use native dialogs or Windows Hello.", prompt: ">" },
   { id: "scoop", label: "Scoop", command: "scoop install https://github.com/omarei-omoto/hush/releases/latest/download/hush.json", note: "Windows, through Scoop.", prompt: ">" },
 ];
 
@@ -51,7 +51,8 @@ export function Install() {
 
       <BlurFade inView delay={0.15}>
         <p className="mx-auto mt-6 max-w-2xl text-center text-[13.5px] leading-relaxed text-muted-foreground">
-          The installer refuses a binary whose sha256 is not the release's, and checks its build provenance when the GitHub CLI is signed in. Then, in your project,{" "}
+          The installer refuses a binary whose sha256 does not match the release, and checks GitHub build-provenance attestations when the GitHub CLI is available (set{" "}
+          <code className="rounded bg-sunken px-1 py-0.5 font-mono text-[0.9em] text-foreground">HUSH_REQUIRE_ATTESTATION=1</code> to make attestation mandatory). Then, in your project,{" "}
           <code className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[0.92em] text-foreground">hush start</code> finds your keys, gets them in, and asks whether an AI
           assistant will be near them.
         </p>

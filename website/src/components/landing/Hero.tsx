@@ -20,12 +20,12 @@ export function Hero({ version }: { version: string }) {
       <div className="mx-auto max-w-6xl px-4 text-center sm:px-6">
         <BlurFade delay={0.05}>
           <a
-            href="/guide/sending-keys-to-your-hosts/"
+            href="/security/"
             className="group mx-auto inline-flex max-w-full items-center gap-2 rounded-full border border-border bg-card/70 py-1 pr-3 pl-1 text-[13px] backdrop-blur transition hover:border-border-strong"
           >
             <span className="shrink-0 rounded-full bg-foreground px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap text-background">New in {version}</span>
             <AnimatedShinyText className="truncate text-muted-foreground" shimmerWidth={140}>
-              hush push sends a key to where your app runs
+              Post-quantum hush/v4 (X-Wing) &amp; zero-app phone passkey approvals
             </AnimatedShinyText>
             <svg viewBox="0 0 24 24" className="size-3.5 shrink-0 text-muted-foreground transition group-hover:translate-x-0.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
               <path d="M5 12h14M13 6l6 6-6 6" />
@@ -62,7 +62,7 @@ export function Hero({ version }: { version: string }) {
             <CopyCommand command="npm i -g @omarei/hush" className="h-12 sm:w-[300px]" />
           </div>
           <p className="mt-4 text-[13px] text-muted-foreground">
-            macOS, Linux and Windows (beta) · zero dependencies · MIT ·{" "}
+            macOS, Linux &amp; Windows · post-quantum ready · zero dependencies · MIT ·{" "}
             <a href="#install" className="underline decoration-border-strong underline-offset-4 hover:text-foreground">
               other ways to install
             </a>
@@ -134,7 +134,7 @@ function ApprovalCard() {
         <div className="min-w-0">
           <div className="text-[13px] font-semibold">Claude Code wants to run</div>
           <div className="mt-0.5 font-mono text-[12.5px] text-ink-2">npm run dev</div>
-          <div className="mt-1 text-[12px] text-muted-foreground">acme-api · 9 keys</div>
+          <div className="mt-1 text-[12px] text-muted-foreground">acme-api · 9 keys · code 4821</div>
         </div>
       </div>
       <div className="mt-3.5 h-9">
@@ -150,7 +150,7 @@ function ApprovalCard() {
               <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M5 12.5l4.5 4.5L19 7.5" />
               </svg>
-              Approved with Touch ID
+              Approved · Touch ID / Face ID
             </motion.div>
           ) : (
             <motion.div key="ask" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} className="grid h-9 grid-cols-2 gap-2 text-[13px] font-medium">

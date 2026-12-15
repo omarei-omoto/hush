@@ -442,9 +442,11 @@ describe("WebAuthnHub, local IPC bridge & broker mount", () => {
       assert.equal(await requestWebAuthnApproval({ action: "run", summary: "x", detail: [], code: "1234", ttlSeconds: null }, 1000), null);
 
       sseAbort.abort();
+      await reader.cancel().catch(() => {});
     } finally {
       hub.close();
       await bridge.close();
+      server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
     }
   });
@@ -477,6 +479,7 @@ describe("WebAuthnHub, local IPC bridge & broker mount", () => {
       assert.equal(mcp.status, 403);
     } finally {
       hub.close();
+      server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
     }
   });

@@ -785,6 +785,7 @@ export async function startLocalWebAuthnBridge(hub: WebAuthnHub): Promise<{ clos
   return {
     close: () =>
       new Promise<void>((resolve) => {
+        server.closeAllConnections?.();
         server.close(() => {
           try {
             if (existsSync(infoFile)) unlinkSync(infoFile);

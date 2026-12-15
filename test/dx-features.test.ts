@@ -261,7 +261,8 @@ describe("Beyond-Varlock DX workflows", () => {
       input: "new_rotated_token_value\n",
     });
     assert.equal(rot.status, 0, rot.stderr);
-    assert.ok((rot.stdout + rot.stderr).includes("https://sentry.io/settings/account/api/auth-tokens/"));
+    assert.match(rot.stdout + rot.stderr, /Generate a replacement at:/);
+    assert.match(rot.stdout + rot.stderr, /updated SENTRY_AUTH_TOKEN/);
 
     // status --json returns structured summary
     const st = runCli(["status", "--json"], { cwd: proj, env });

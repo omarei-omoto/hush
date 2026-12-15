@@ -2,6 +2,33 @@
 
 All notable changes to hush. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [semver](https://semver.org). Pre-1.0, minor versions may break things — each entry says so when it does.
 
+## 0.14.0 — 2026-12-15
+
+Nothing breaks for existing `hush/v3` vaults; post-quantum `hush/v4` is opt-in per vault via `hush init --pq` or `hush secure --pq`.
+
+### Added
+
+- **Post-quantum hybrid cryptography (`hush/v4`, IETF X-Wing):** pure zero-dependency FIPS 203 `ML-KEM-768` + `X25519` key wrapping (`hush id --pq`, `hush init --pq`, `hush secure --pq`), verified byte-for-byte against OpenSSL 3.6 native `ml-kem-768`. `hush/v4` also signs `onlyIn` and `project` folder restrictions inside the admin header and refuses `v4 → v3 → v2` downgrades.
+- **Zero-app phone & cross-Mac biometric approvals (WebAuthn Passkeys):** pair an iPhone (Face ID), Android phone (Fingerprint), or another Mac (Touch ID) with `hush approvals pair --phone` and `hush approvals listen --web`, or automatically at `/approve` on an HTTPS Tailnet broker. Verifies hardware P-256 ES256 assertions (`UP=1, UV=1`) bound to the exact command, sets, code, decision, and single-use nonce, with optional push webhook (`--notify-url`).
+- **Background approval daemon (`hush approvals listen --install | --uninstall`):** installs a macOS `launchd` LaunchAgent or Linux `systemd --user` service.
+- **Beyond-Varlock DX commands:**
+  - `hush completion <zsh|bash|fish|pwsh|nu>` — generated tab completions for five shells.
+  - `hush schema init | check` — infer or validate `.env.schema` without ever decrypting values.
+  - `hush diff [ref]` and `hush diff-driver --install` — human-readable structural git diffs of `.hush/vault.json`.
+  - `hush git-hook --install | --uninstall | check` — pre-commit guard blocking staged plaintext `.env` files, conflicted vaults, and invalid schemas.
+  - `hush rotate-secret <KEY>` — guided rotation showing provider URLs, hidden input, vault update, and host re-push.
+  - `hush status [--json]` — unified posture, post-quantum, approver, and doctor overview.
+  - `hush run --only`, `--exclude`, and `--only-sets` for per-command secret narrowing.
+  - Single-spawn `hush hook-env` backend for `hush hook` (plus bash array `PROMPT_COMMAND` & fish startup load fixes).
+  - Per-command `--help`, Levenshtein typo suggestions, and declarative boolean-flag parsing.
+- **Cross-platform security rungs:** Linux Secret Service (`secret-tool`) key storage for rung 2, Windows Hello (`UserConsentVerifier`) biometric approvals for rung 4.
+- **New importers, providers & deployment templates:** `--format infisical`, `bitwarden`, `vault` (HashiCorp Vault KV v1 & v2), and `aws` (`--key NAME` for plain strings) plus automatic JSON format detection; 20+ new provider rotation links; `--qr-invert` & light-terminal `COLORFGBG` auto-detection; multi-stage non-root relay `Dockerfile` (`deploy/relay/Dockerfile`) with deploy guide; GitLab CI and CircleCI templates (`deploy/ci/`).
+
+### Security
+
+- **Core & vault hardening:** strict duplicate-key & prototype-pollution JSON parsing, canonical base64url checks, low-order X25519/P-256 rejection, `security -i` hex stdin for macOS Keychain, admin-signed merge & rollback enforcement, scoped `hush verify`, and `hush doctor --strict`.
+- **Agent, MCP, UI, broker, relay & CI hardening:** moved `.env.schema` validation and `planPush` real-value checks after `requestApproval()` (closing pre-approval value oracles); enforced `policy.denyKeys` across MCP and CLI (including headless hosts); blocked Windows LOLBins & `./cmd` path spoofing in `policy.ts`; gated `/api/team` and policy-weakening `/api/policy` behind approvals; moved broker device storage to `~/.hush/broker/` with Ed25519 lease signing & client pinning; fixed relay listener biometric cache deadlock (`noCache`) and bounded relay memory to 64 MB; added `HUSH_REQUIRE_ATTESTATION=1` enforcement to installers and `action.yml`.
+
 ## 0.13.2 — 2026-10-18
 
 Nothing breaks.

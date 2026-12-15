@@ -2,6 +2,20 @@
 
 All notable changes to hush. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [semver](https://semver.org). Pre-1.0, minor versions may break things — each entry says so when it does.
 
+## 0.15.0 — 2026-12-15
+
+Nothing breaks for existing `hush/v3` or `hush/v4` vaults. Global Trusted Devices and per-set API host allowlists (`--only-hosts`) are opt-in.
+
+### Added
+
+- **Global Trusted Devices (`hush devices` & `hush ui → Devices`):** pair your own Macs, PCs, and phones (WebAuthn passkeys) once over Tailscale or your local LAN so encrypted global secrets sync bidirectionally via 3-way merge and one biometric unlock (`hush devices unlock`, bounded ≤ 1 hour, never auto-approving `reveal` or `add`) unlocks your other trusted devices on the same Tailnet or LAN. Includes `hush devices serve --install | --uninstall` (`launchd` / `systemd --user`), `hush devices policy --remote-unlock on --notify-url <https>`, opportunistic auto-sync on global edits, and 1-click **Add my trusted computers** in `hush ui → Team`.
+- **Signed per-set API host allowlisting (`--only-hosts`):** pin any secret set to official API host patterns (`hush env describe <set> --only-hosts api.stripe.com`, or via `hush ui` Edit Set with 1-click provider host suggestions). Stored and Ed25519-signed inside `hush/v4` admin headers, and enforced inside `hush request`, MCP `hush_request`, and the Tailnet broker before any approval dialog opens or any network bytes leave the machine — stopping prompt-injected secret exfiltration to untrusted domains.
+- **Landing page, live demo & docs updates:** updated `tryhush.dev` with Trusted Devices and host-pinned agent requests, rebuilt the interactive demo with pinned sets and a sanitized Devices tab, and added AEO/SEO infrastructure (`llms.txt`, JSON-LD, FAQ, comparison & pillar guides).
+
+### Security
+
+- **Hardened Trusted Devices mesh:** Tailnet-first strict IP binding (`100.64.0.0/10`) with immutable Tailscale `whois` `StableID` pinning; zero-knowledge pairing (pairing secret never leaves the wire, HMAC-SHA256 + Ed25519 PoP over a fresh nonce, atomic join mutex, 5-strike auto-burn lockout, and matching 6-digit visual safety code); end-to-end LAN envelope encryption (`hush/mesh-box/v1`, ephemeral X25519 + HKDF-SHA256 + AES-256-GCM) hiding key/set metadata on Wi-Fi; browser `Origin` (403) and public/cloud-metadata (`169.254.0.0/16`) SSRF blocking; strict unlock-grant sender-issuer binding, concurrent approval flood cap, `0600` pre-join vault backups, serialized race-free 3-way sync, headless `--remote-unlock on` strict mode, and instant DEK rotation on device revocation.
+
 ## 0.14.0 — 2026-12-15
 
 Nothing breaks for existing `hush/v3` vaults; post-quantum `hush/v4` is opt-in per vault via `hush init --pq` or `hush secure --pq`.

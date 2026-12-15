@@ -19,7 +19,7 @@ import { Vault, resolveVaultPath, slugifyEnv, assertScopeName } from "../src/vau
 import { requestApproval, clearApprovalCache, type ApprovalDeps } from "../src/approval.ts";
 import { scanRepo } from "../src/scan.ts";
 import { checkAndRecord } from "../src/integrity.ts";
-import { createIdentity } from "../src/identity.ts";
+import { createIdentity, setSecurityBinaryForTests } from "../src/identity.ts";
 import { ensureHelper } from "../src/biometry.ts";
 import { maybeNudge } from "../src/secure.ts";
 
@@ -669,36 +669,55 @@ describe("a structural change refuses to merge rather than guessing", () => {
 });
 
 describe("the private key never appears in an argument list", () => {
-  test("hush hands it to `security` on stdin, where the process table cannot see it", {
+  test("hush uses /usr/bin/security -i over stdin (-X hex) and ignores a fake security on PATH", {
     skip: platform() === "darwin" ? false : "macOS keychain only",
   }, () => {
-    // Arguments are world-readable through ps(1) for the life of the call. A
-    // fake `security` on PATH records its own argv, which is the only way to
-    // check this without writing to the real keychain.
     const dir = mkdtempSync(join(tmpdir(), "hush-sec-"));
     const saved = { path: process.env.PATH, home: process.env.HUSH_HOME, no: process.env.HUSH_NO_KEYCHAIN };
     try {
       const log = join(dir, "argv.log");
+      const stdinLog = join(dir, "stdin.log");
+      const store = join(dir, "stored.txt");
+      const fake = join(dir, "security");
       writeFileSync(
-        join(dir, "security"),
-        `#!/bin/sh\nprintf '%s\\n' "$@" >> ${log}\ncat > ${join(dir, "stdin.log")}\nexit 0\n`,
+        fake,
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.argv[2] === "-i") {
+  const input = fs.readFileSync(0, "utf8");
+  fs.appendFileSync(${JSON.stringify(stdinLog)}, input);
+  const m = input.match(/-X\\s+([0-9a-f]+)/i);
+  if (m) fs.writeFileSync(${JSON.stringify(store)}, Buffer.from(m[1], "hex").toString("utf8"));
+  process.exit(0);
+}
+if (process.argv[2] === "find-generic-password" && fs.existsSync(${JSON.stringify(store)})) {
+  process.stdout.write(fs.readFileSync(${JSON.stringify(store)}, "utf8"));
+  process.exit(0);
+}
+process.exit(1);
+`,
         { mode: 0o755 },
       );
       process.env.PATH = dir + ":" + (saved.path ?? "");
       process.env.HUSH_HOME = dir;
       delete process.env.HUSH_NO_KEYCHAIN;
 
+      // Without the in-process seam, a fake `security` on PATH must never be called.
+      setSecurityBinaryForTests(fake);
       const id = createIdentity("argvtest", true);
       const secret = encodeSecret({ pub: id.pub!, priv: id.priv! });
+      const hex = Buffer.from(secret, "utf8").toString("hex");
 
       const argv = existsSync(log) ? readFileSync(log, "utf8") : "";
-      assert.notEqual(argv, "", "the fake security was never called");
+      assert.notEqual(argv, "", "the injected security seam was never called");
       assert.ok(!argv.includes(secret), "the private key was passed as a command-line argument");
-      assert.ok(!argv.includes(secret.slice(0, 24)), "part of the private key was passed as an argument");
-      // It really did go somewhere — stdin.
-      const viaStdin = readFileSync(join(dir, "stdin.log"), "utf8");
-      assert.equal(viaStdin.trim(), secret, "the key did not reach security on stdin");
+      assert.ok(!argv.includes(hex), "the hex private key was passed as a command-line argument");
+      const viaStdin = readFileSync(stdinLog, "utf8");
+      assert.ok(viaStdin.includes(`-X ${hex}`), "the key did not reach security -i on stdin as -X hex");
+      assert.equal(id.source, "macOS Keychain");
     } finally {
+      setSecurityBinaryForTests(null);
       for (const [k, v] of [["PATH", saved.path], ["HUSH_HOME", saved.home], ["HUSH_NO_KEYCHAIN", saved.no]] as const) {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
@@ -709,14 +728,20 @@ describe("the private key never appears in an argument list", () => {
 });
 
 describe("biometry: the platform gate", () => {
-  test("everywhere but macOS, gating reports itself unavailable rather than trying", () => {
+  test("everywhere but macOS and Windows, gating reports itself unavailable rather than trying", () => {
     // Removing this check is invisible on a mac — which is the only machine
     // this is developed on — and turns every Linux install into a swiftc error
     // in the middle of an approval.
-    for (const plat of ["linux", "win32", "freebsd", "android"]) {
+    for (const plat of ["linux", "freebsd", "android"]) {
       const r = ensureHelper(plat);
       assert.equal(r.ok, false, `${plat}: tried to compile a macOS helper`);
-      assert.match(r.reason ?? "", /macOS-only/, `${plat}: refused for the wrong reason`);
+      assert.match(r.reason ?? "", /local biometry/, `${plat}: refused for the wrong reason`);
+    }
+    // On non-Windows hosts, win32 looks for PowerShell rather than swiftc.
+    if (process.platform !== "win32") {
+      const w = ensureHelper("win32");
+      assert.equal(w.ok, false);
+      assert.match(w.reason ?? "", /PowerShell|Windows Hello/);
     }
     // And on macOS it does not refuse for that reason, so the check is not
     // simply refusing everything.

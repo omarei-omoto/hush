@@ -25,7 +25,7 @@
  * Heroku, Expo EAS, Deno Deploy, …) are deliberately absent: an argument is
  * on the command line, in the process list and in an agent's transcript.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface HostOptions {
@@ -123,15 +123,22 @@ const first = (...rules: (string | null)[]): string | null => rules.find((r) => 
 
 // ---------------------------------------------------------- project files
 
+const MAX_CONFIG_BYTES = 1024 * 1024;
 const read = (path: string): string | null => {
+  let fd: number | null = null;
   try {
-    return existsSync(path) ? readFileSync(path, "utf8") : null;
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_CONFIG_BYTES) return null;
+    return readFileSync(fd, "utf8");
   } catch {
     return null;
+  } finally {
+    if (fd !== null) closeSync(fd);
   }
 };
 
-/** A JSON file, with // and /* comments allowed (wrangler.jsonc). Never a code path: only JSON.parse. */
+/** A JSON file, with // and /* comments and trailing commas allowed (wrangler.jsonc). */
 function jsonc(text: string): unknown {
   let out = "";
   let inString = false;
@@ -153,8 +160,28 @@ function jsonc(text: string): unknown {
       i++;
     } else out += c;
   }
-  // Trailing commas, which wrangler.jsonc allows.
-  return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1"));
+  // Strip trailing commas outside string literals only.
+  let clean = "";
+  inString = false;
+  for (let i = 0; i < out.length; i++) {
+    const c = out[i];
+    if (inString) {
+      clean += c;
+      if (c === "\\") clean += out[++i] ?? "";
+      else if (c === '"') inString = false;
+    } else if (c === '"') {
+      inString = true;
+      clean += c;
+    } else if (c === ",") {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j++;
+      if (out[j] === "}" || out[j] === "]") continue;
+      clean += c;
+    } else {
+      clean += c;
+    }
+  }
+  return JSON.parse(clean);
 }
 
 /** A top-level `key = "value"` from a TOML file: the one shape these files use for a name. */
@@ -439,7 +466,7 @@ export const HOSTS: Host[] = [
     env: { noun: "environment scope" },
     exists: (o) => ["variable", "get", o.name, ...opt("--repo", o.target), ...opt("--scope", o.env)],
     argv: (o) => [
-      "variable", o.exists ? "update" : "set", o.name,
+      "variable", o.exists ? "update" : "set", o.name, "--masked",
       ...opt("--repo", o.target),
       ...opt("--scope", o.env),
     ],

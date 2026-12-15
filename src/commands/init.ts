@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { Vault, namedVaultPath, assertProjectHushDir } from "../vault.ts";
-import { loadIdentity, createIdentity, publicKeyOf } from "../identity.ts";
+import { loadIdentity, createIdentity, createPqIdentity, loadPqIdentity, publicKeyOf } from "../identity.ts";
 import { type Args, bool, str } from "../cli/args.ts";
 import { bold, cyan, die, dim, green, info } from "../cli/output.ts";
 import { askAgentQuestion, ensureGitignore } from "../cli/context.ts";
@@ -19,8 +19,12 @@ export async function cmdInit(a: Args): Promise<void> {
     die(`A vault already exists at ${vaultPath}.`, "Pass --force to replace it.");
   }
 
+  const wantPq = bool(a, "pq");
   let id = loadIdentity();
-  if (!id) {
+  if (wantPq) {
+    const pqState = loadPqIdentity() ?? createPqIdentity();
+    id = loadIdentity() ?? { pq: pqState.pq, source: pqState.source };
+  } else if (!id) {
     info(dim("No identity on this machine yet — creating one."));
     id = createIdentity();
     info(`${green("✓")} identity created  ${dim(`(stored in ${id.source})`)}`);
@@ -31,9 +35,15 @@ export async function cmdInit(a: Args): Promise<void> {
   Vault.create(
     vaultPath,
     name,
-    id.pub
-      ? { name: memberName, pub: id.pub, priv: id.priv }
-      : { name: memberName, ageRecipient: id.age!.recipients[0] },
+    wantPq && id.pq
+      ? { name: memberName, pq: id.pq }
+      : id.pub
+        ? { name: memberName, pub: id.pub, priv: id.priv }
+        : id.pq
+          ? { name: memberName, pq: id.pq }
+          : id.se
+            ? { name: memberName, sePub: id.se.pub }
+            : { name: memberName, ageRecipient: id.age!.recipients[0] },
   );
   ensureGitignore(hushDir);
 

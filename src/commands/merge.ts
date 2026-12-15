@@ -15,7 +15,7 @@ import { existsSync, readFileSync, writeFileSync, unlinkSync, appendFileSync, mk
 import { join, dirname, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Vault, safeText, locateProject, audit, assertScopeName, assertKeyName, type VaultFile, type SecretEntry } from "../vault.ts";
-import { assertVaultShape, withVaultLock, writeFileAtomic } from "../vault-files.ts";
+import { assertVaultShape, withVaultLock, writeFileAtomic, writeRepoFile } from "../vault-files.ts";
 import { loadIdentity } from "../identity.ts";
 import { mergeVaults, type MergeConflict, type MergeResult } from "../merge.ts";
 import { type Args, bool, str } from "../cli/args.ts";
@@ -90,7 +90,7 @@ function writeConflicts(vaultPath: string, r: MergeResult, displayPath: string):
     return;
   }
   const record: ConflictRecord = { vault: displayPath, at: new Date().toISOString(), conflicts: r.conflicts };
-  writeFileSync(file, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+  writeRepoFile(file, JSON.stringify(record, null, 2) + "\n");
 }
 
 /**
@@ -272,9 +272,10 @@ function mergePick(a: Args, vaultPath: string): void {
     vault.delete(c.set, c.key);
   } else {
     const entry = side.entry as SecretEntry;
-    // The recorded entry was sealed under this vault's key at merge time. If
-    // the vault has moved on since, it no longer fits: merge again.
-    if (entry.gen !== vault.data.dek.generation) {
+    // The recorded entry was sealed under this set's key at merge time (its own
+    // key if restricted, else the vault key). If that key moved on since, refuse.
+    const expectedGen = vault.data.setKeys?.[c.set]?.generation ?? vault.data.dek.generation;
+    if (entry.gen !== expectedGen) {
       die("The vault's key changed since this merge was recorded.", "Run hush merge again, then pick.");
     }
     vault.data.envs[c.set] ??= {};
@@ -284,7 +285,7 @@ function mergePick(a: Args, vaultPath: string): void {
   vault.save();
   const rest = record.conflicts.filter((x) => x !== c);
   if (rest.length) {
-    writeFileSync(conflictFile(vaultPath), JSON.stringify({ ...record, conflicts: rest }, null, 2) + "\n", { mode: 0o600 });
+    writeRepoFile(conflictFile(vaultPath), JSON.stringify({ ...record, conflicts: rest }, null, 2) + "\n");
   } else {
     unlinkSync(conflictFile(vaultPath));
   }

@@ -1,0 +1,42 @@
+# CircleCI template for hush (#14).
+#
+# Prerequisites:
+#   1. Create a scoped CI identity locally:
+#        hush ci create circleci --sets prod
+#   2. Commit `.hush/vault.json`.
+#   3. Store `HUSH_IDENTITY` as a project or Context environment variable in CircleCI.
+
+version: 2.1
+
+commands:
+  install-hush:
+    parameters:
+      version:
+        type: string
+        default: "0.14.0"
+    steps:
+      - run:
+          name: Install hush
+          command: npm install -g "@omarei/hush@<< parameters.version >>"
+
+jobs:
+  deploy:
+    docker:
+      - image: cimg/node:22.14
+    steps:
+      - checkout
+      - install-hush
+      - run:
+          name: Verify vault and deploy
+          command: |
+            hush verify --env prod
+            hush run --use prod -- ./scripts/deploy.sh
+
+workflows:
+  release:
+    jobs:
+      - deploy:
+          context: production-hush
+          filters:
+            branches:
+              only: main

@@ -42,13 +42,13 @@ runs:
           echo "::error title=hush::no identity given — create one with 'hush ci create <name> --sets <set>' and pass it as a secret"
           exit 1
         fi
-        case "$HUSH_ACTION_IDENTITY" in
-          hush_sk_*) ;;
-          *) echo "::error title=hush::that does not look like a hush identity (it starts with hush_sk_)"; exit 1 ;;
-        esac
+        if ! [[ "$HUSH_ACTION_IDENTITY" =~ ^hush_(sk|pqsk)_[A-Za-z0-9_-]+$ ]]; then
+          echo "::error title=hush::that does not look like a single-line hush identity (expected hush_sk_… or hush_pqsk_…)"
+          exit 1
+        fi
         echo "::add-mask::$HUSH_ACTION_IDENTITY"
         {
-          echo "HUSH_IDENTITY=$HUSH_ACTION_IDENTITY"
+          printf 'HUSH_IDENTITY=%s\n' "$HUSH_ACTION_IDENTITY"
           echo "HUSH_NO_KEYCHAIN=1"
           echo "HUSH_NO_NUDGE=1"
         } >> "$GITHUB_ENV"
@@ -66,7 +66,7 @@ runs:
         set -euo pipefail
         dir="$RUNNER_TEMP/hush-bin"
         v="$HUSH_ACTION_VERSION"; [ "$v" = latest ] && v=""
-        HUSH_VERSION="$v" HUSH_INSTALL_DIR="$dir" sh "$GITHUB_ACTION_PATH/scripts/install.sh"
+        HUSH_VERSION="$v" HUSH_INSTALL_DIR="$dir" HUSH_REQUIRE_ATTESTATION=1 sh "$GITHUB_ACTION_PATH/scripts/install.sh"
         echo "$dir" >> "$GITHUB_PATH"
 
     - name: install hush (binary, Windows)
@@ -80,6 +80,7 @@ runs:
         $dir = Join-Path $env:RUNNER_TEMP 'hush-bin'
         $env:HUSH_VERSION = if ($env:HUSH_ACTION_VERSION -eq 'latest') { '' } else { $env:HUSH_ACTION_VERSION }
         $env:HUSH_INSTALL_DIR = $dir
+        $env:HUSH_REQUIRE_ATTESTATION = '1'
         & (Join-Path $env:GITHUB_ACTION_PATH 'scripts\install.ps1')
         Add-Content -Path $env:GITHUB_PATH -Value $dir
 

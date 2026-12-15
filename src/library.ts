@@ -27,7 +27,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { Vault, namedVaultPath, ValidationError, loadUse, assertProjectHushDir, onlyInAllows, assertScopeName, assertKeyName, slugifyEnv, type EnvMeta } from "./vault.ts";
+import { Vault, namedVaultPath, ValidationError, loadUse, assertProjectHushDir, onlyInAllows, assertScopeName, assertKeyName, slugifyEnv, writeFileAtomic, writeRepoFile, type EnvMeta } from "./vault.ts";
 import { hushHome } from "./identity.ts";
 import type { Opener } from "./crypto.ts";
 import { setNameFor } from "./services.ts";
@@ -301,7 +301,9 @@ export function saveLinks(hushDir: string, use: string[], opts: { confirm?: bool
   // Order is precedence (later wins), so the file keeps the order it was
   // given — never sorted — and mentioning a set again moves it to the end,
   // which is how "hush use <set>" on an already-used set makes it win.
-  writeFileSync(linksPath(hushDir), JSON.stringify({ use: lastMentionWins(use) }, null, 2) + "\n");
+  // Use writeRepoFile so a committed symlink at `.hush/envs.json` can never
+  // overwrite `~/.hush/policy.json` or another file outside the repository.
+  writeRepoFile(linksPath(hushDir), JSON.stringify({ use: lastMentionWins(use) }, null, 2) + "\n");
   // Linking a set yourself is confirming it for this project on this machine.
   // A link hush rewrites on its own (a group renamed) says confirm: false.
   if (added.length && opts.confirm !== false) confirmLinks(hushDir, added);
@@ -402,7 +404,7 @@ const confirmationsPath = (): string => join(hushHome(), "confirmed-links.json")
 
 function loadConfirmations(): Record<string, string[]> {
   try {
-    const j = JSON.parse(readFileSync(confirmationsPath(), "utf8"));
+    const j = parseJson(readFileSync(confirmationsPath(), "utf8")) as Record<string, string[]>;
     return j && typeof j === "object" && !Array.isArray(j) ? j : {};
   } catch {
     return {};
@@ -422,7 +424,7 @@ export function confirmLinks(hushDir: string, names: string[]): void {
   const place = placeOf(hushDir);
   all[place] = [...new Set([...(all[place] ?? []), ...names])];
   mkdirSync(hushHome(), { recursive: true, mode: 0o700 });
-  writeFileSync(confirmationsPath(), JSON.stringify(all, null, 2) + "\n", { mode: 0o600 });
+  writeFileAtomic(confirmationsPath(), JSON.stringify(all, null, 2) + "\n", 0o600);
 }
 
 /**
@@ -444,6 +446,7 @@ export function composeSets(
   id: Opener,
   hushDir: string | null,
   extra: string[] = [],
+  opts: { onlyExtra?: boolean } = {},
 ): Composed {
   const secrets: Record<string, string> = {};
   const layers: string[] = [];
@@ -462,6 +465,12 @@ export function composeSets(
    * resolve their sets here.
    */
   const fitsHere = (vault: Vault, name: string, typedAs: string): boolean => {
+    const owner = ownerOf(vault, name);
+    if (owner && (!place || !sameFolder(owner, place))) {
+      if (typed.has(typedAs)) throw new ValidationError(onlyInMessage(vault.envLabel(name), [owner], place));
+      blocked.push({ name: vault.envLabel(name), onlyIn: [owner] });
+      return false;
+    }
     const onlyIn = onlyInOf(vault, name);
     if (!onlyIn || allowedAt(onlyIn, place)) return true;
     if (typed.has(typedAs)) throw new ValidationError(onlyInMessage(vault.envLabel(name), onlyIn, place));
@@ -495,8 +504,16 @@ export function composeSets(
     return false;
   };
   // Position is precedence: a name the project already uses, named again in
-  // `extra`, moves to the end so it wins for this run.
-  const names = lastMentionWins([...usedSets(hushDir), ...extra]);
+  // `extra`, moves to the end so it wins for this run. When `onlyExtra` is
+  // set (`hush run --only-sets`), skip the project's implicit "default" and
+  // linked sets so a wrapped tool or MCP server sees strictly the sets named.
+  const names = lastMentionWins(opts.onlyExtra ? [...extra] : [...usedSets(hushDir), ...extra]);
+
+  // If a cloned repo's committed `.hush/link.json` points straight at this
+  // machine's global library vault, its sets are still personal library sets
+  // and must go through `confirmedHere()` rather than bypassing confirmation.
+  const projectIsGlobal = Boolean(project && library && sameFolder(dirname(project.path), dirname(library.path)));
+  const projectOwn = projectIsGlobal ? null : project;
 
   for (const name of names) {
     // A group: every set filed under it now, in label order, each under the
@@ -533,8 +550,8 @@ export function composeSets(
     }
     if (name === "default") {
       // Only this project's own default. The library's is opt-in, below.
-      if (project?.hasSet("default") && allowed("default") && fitsHere(project, "default", "default")) {
-        Object.assign(secrets, project.materialize(id, "default"));
+      if (projectOwn?.hasSet("default") && allowed("default") && fitsHere(projectOwn, "default", "default")) {
+        Object.assign(secrets, projectOwn.materialize(id, "default"));
         layers.push("default");
       }
       continue;
@@ -554,9 +571,9 @@ export function composeSets(
       }
       continue;
     }
-    if (project?.hasSet(name)) {
-      if (!allowed(name) || !fitsHere(project, name, name)) continue;
-      Object.assign(secrets, project.materialize(id, name));
+    if (projectOwn?.hasSet(name)) {
+      if (!allowed(name) || !fitsHere(projectOwn, name, name)) continue;
+      Object.assign(secrets, projectOwn.materialize(id, name));
       layers.push(name);
     } else if (library?.hasSet(name)) {
       if (!confirmedHere(name) || !fitsHere(library, name, name)) continue;

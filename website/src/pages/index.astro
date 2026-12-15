@@ -109,8 +109,9 @@ const agents = ["Claude Code", "Codex", "Cursor", "Windsurf", "Gemini CLI", "VS 
                 Heavily tested. Not yet reviewed. Honest about both.
               </h2>
               <p class="mt-5 max-w-xl text-[15px] leading-relaxed text-ink-2">
-                hush is pre-1.0, it has one author, and it has not had an external security review. The crypto is a standard construction — age's — rather than anything
-                invented here, with a differential test suite against an independent reimplementation. That is not the same as someone qualified having looked at it.
+                hush is pre-1.0, it has one author, and it has not had an external security review. The crypto uses standard constructions — X25519 + AES-256-GCM, plus
+                post-quantum hybrid X-Wing (<code class="font-mono text-[0.9em]">ML-KEM-768 + X25519</code>) in <code class="font-mono text-[0.9em]">hush/v4</code> — cross-checked
+                against independent reimplementations and OpenSSL 3.6. That is still not the same as an external audit.
               </p>
             </div>
             <ul class="space-y-3 self-center">

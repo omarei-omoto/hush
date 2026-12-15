@@ -1,7 +1,7 @@
 # hush on a tailnet: design
 
-Status: **steps 1 to 4 shipped in 0.11.0.** Step 5 is a plan, to be argued
-with before it is built.
+Status: **steps 1 to 4 and phone WebAuthn approvals are shipped.** Dynamic
+short-lived credential minting remains a plan.
 
 ## Using it (step 2)
 
@@ -203,9 +203,14 @@ A **hush broker** is `hush serve --tailnet` on one tailnet device: a home
 server, a mini PC, a VPS. It holds a library vault, ideally with a hardware
 key (Secure Enclave or YubiKey). It serves:
 
-- **MCP over HTTPS**, through `tailscale serve`. Any agent on any tailnet
-  machine adds `https://hush.<tailnet>.ts.net/mcp` as a remote MCP server,
-  with no token to paste.
+- **MCP over HTTPS**, directly on the node's tailnet IP using a Tailscale TLS
+  certificate (`tailscale cert`, NOT behind `tailscale serve`, so `whois` sees
+  the real peer IP instead of `127.0.0.1`). Any agent on any tailnet machine
+  adds `https://<node>.<tailnet>.ts.net:8788/mcp` as a remote MCP server, with
+  no token to paste.
+- **Zero-app phone & cross-Mac WebAuthn approvals** at `/approve`: open on an
+  iPhone (Face ID), Android phone (Fingerprint), or another Mac (Touch ID) over
+  your tailnet to approve broker requests and leases cryptographically (`UV=1`).
 - **A small HTTP API** for `hush` on other tailnet machines (`hush run
   --from <broker>`).
 
@@ -267,7 +272,10 @@ This needs a proper review before anyone puts production keys behind it.
    <broker>`: sealed to an enrolled key, approval-gated, logged.
 4. **Teams.** *Done (0.11.0).* Sets granted through tailnet app capabilities.
    The audit log names each caller.
-5. **Minting**, and **approving from a phone**, built on the same broker.
+5. **Approving from a phone / other Mac** — *Done (0.14.0).* `hush approvals
+   pair --phone` and automatic `/approve` mounting on the HTTPS Tailnet broker
+   verify WebAuthn P-256 passkey assertions (`UP=1, UV=1`) with zero mobile app
+   required. Dynamic vendor token minting stays planned.
 
 ## Open questions
 

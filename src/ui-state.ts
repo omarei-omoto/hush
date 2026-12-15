@@ -75,7 +75,11 @@ export function requireProjectVault(ctx: UiCtx): Vault {
 /** The founding-member shape Vault.create()/ensureProjectVault() want, built the same way `hush init` builds it. */
 function memberOf(id: ResolvedIdentity): Parameters<typeof Vault.create>[2] {
   const name = process.env.USER || process.env.USERNAME || "me";
-  return id.pub ? { name, pub: id.pub, priv: id.priv } : { name, ageRecipient: id.age!.recipients[0] };
+  return id.pub
+    ? { name, pub: id.pub, priv: id.priv }
+    : id.se
+      ? { name, sePub: id.se.pub }
+      : { name, ageRecipient: id.age!.recipients[0] };
 }
 
 /**

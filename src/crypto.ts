@@ -26,6 +26,14 @@ import {
   verify as edVerify,
   type KeyObject,
 } from "node:crypto";
+import {
+  MLKEM768_CT_BYTES,
+  MLKEM768_EK_BYTES,
+  mlkem768Decapsulate,
+  mlkem768Encapsulate,
+  mlkem768KeyGenFromSeed,
+  validateMlkem768Ek,
+} from "./mlkem.ts";
 
 /**
  * Raised when the *input* is wrong, as opposed to something going wrong.
@@ -70,11 +78,47 @@ export const SCHEME_V2 = "hush/v2";
  * v2; only the header is new.
  */
 export const SCHEME_V3 = "hush/v3";
+/**
+ * The post-quantum hybrid format (hush/v4):
+ *   - Supports IETF X-Wing (`ML-KEM-768 + X25519`) hybrid KEM DEK wraps that
+ *     defeat "Harvest Now, Decrypt Later" quantum adversaries while preserving
+ *     classical X25519 security if ML-KEM were ever broken.
+ *   - Extends the admin-signed header to also cover set folder restrictions
+ *     (`meta.onlyIn` and `meta.project`) so a repo writer cannot strip them.
+ */
+export const SCHEME_V4 = "hush/v4";
+
+export const isSignedScheme = (scheme: string | undefined): boolean =>
+  scheme === SCHEME_V3 || scheme === SCHEME_V4;
+
+const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const B64U_RE = /^[A-Za-z0-9_-]+$/;
 
 const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
-const ub64 = (s: string) => Buffer.from(s, "base64");
+const ub64 = (s: string, label = "base64"): Buffer => {
+  if (typeof s !== "string" || !s.length || s.length % 4 !== 0 || !B64_RE.test(s)) {
+    throw new ValidationError(`malformed ${label}`);
+  }
+  return Buffer.from(s, "base64");
+};
 const b64u = (b: Uint8Array) => Buffer.from(b).toString("base64url");
-const ub64u = (s: string) => Buffer.from(s, "base64url");
+const ub64u = (s: string, label = "base64url"): Buffer => {
+  if (typeof s !== "string") throw new ValidationError(`malformed ${label}`);
+  if (s.length === 0) return Buffer.alloc(0);
+  if (!B64U_RE.test(s)) throw new ValidationError(`malformed ${label}`);
+  const buf = Buffer.from(s, "base64url");
+  if (buf.toString("base64url") !== s) throw new ValidationError(`non-canonical ${label}`);
+  return buf;
+};
+
+/** Enforce standard 96-bit IV and 128-bit GCM auth tag lengths (NIST SP 800-38D). */
+function checkedIvTag(ivStr: string, tagStr: string): { iv: Buffer; tag: Buffer } {
+  const iv = ub64(ivStr, "iv");
+  const tag = ub64(tagStr, "auth tag");
+  if (iv.length !== 12) throw new ValidationError("invalid AES-GCM IV length");
+  if (tag.length !== 16) throw new ValidationError("invalid AES-GCM auth tag length");
+  return { iv, tag };
+}
 
 /** AES-256-GCM ciphertext. */
 export interface Sealed {
@@ -105,6 +149,8 @@ export interface Opener {
   age?: { recipients: string[]; identityPath: string };
   /** A Secure Enclave identity: its public key, and the sealed blob only this Mac's enclave can use. */
   se?: { pub: Buffer; blobPath: string };
+  /** A post-quantum hybrid X-Wing (`ML-KEM-768 + X25519`) identity. */
+  pq?: PqIdentity;
 }
 
 // ---------------------------------------------------------------- identities
@@ -134,7 +180,7 @@ export const encodePub = (pub: Buffer): string => PK_PREFIX + b64u(pub);
 export function decodePub(s: string): Buffer {
   const t = s.trim();
   if (!t.startsWith(PK_PREFIX)) throw new ValidationError(`not a hush public key: ${t.slice(0, 16)}…`);
-  const raw = ub64u(t.slice(PK_PREFIX.length));
+  const raw = ub64u(t.slice(PK_PREFIX.length), "public key");
   if (raw.length !== 32) throw new ValidationError("public key must be 32 bytes");
   return raw;
 }
@@ -146,7 +192,7 @@ export const encodeSecret = (id: Identity): string =>
 export function decodeSecret(s: string): Identity {
   const t = s.trim();
   if (!t.startsWith(SK_PREFIX)) throw new ValidationError("not a hush secret key");
-  const raw = ub64u(t.slice(SK_PREFIX.length));
+  const raw = ub64u(t.slice(SK_PREFIX.length), "secret key");
   if (raw.length !== 64) throw new ValidationError("secret key must be 64 bytes");
   return { pub: raw.subarray(0, 32), priv: raw.subarray(32) };
 }
@@ -180,10 +226,12 @@ export function sealValue(dek: Buffer, env: string, key: string, plaintext: stri
  * value by value still opens.
  */
 export function openValue(dek: Buffer, env: string, key: string, s: Sealed, generation?: number): string {
-  const d = createDecipheriv("aes-256-gcm", dek, ub64(s.iv));
+  const { iv, tag } = checkedIvTag(s.iv, s.tag);
+  const ct = s.ct === "" ? Buffer.alloc(0) : ub64(s.ct, "ciphertext");
+  const d = createDecipheriv("aes-256-gcm", dek, iv, { authTagLength: 16 });
   d.setAAD(generation === undefined ? valueAadLegacy(env, key) : valueAadBound(env, key, generation));
-  d.setAuthTag(ub64(s.tag));
-  return Buffer.concat([d.update(ub64(s.ct)), d.final()]).toString("utf8");
+  d.setAuthTag(tag);
+  return Buffer.concat([d.update(ct), d.final()]).toString("utf8");
 }
 
 // --------------------------------------------------------------- DEK wrapping
@@ -212,17 +260,21 @@ export function wrapDek(dek: Buffer, recipientPub: Buffer): Wrap {
 }
 
 export function unwrapDek(w: Wrap, id: Identity): Buffer {
-  const ephPub = ub64(w.epk);
+  const ephPub = ub64(w.epk, "ephemeral key");
+  if (ephPub.length !== 32) throw new ValidationError("invalid ephemeral X25519 key length");
+  const { iv, tag } = checkedIvTag(w.iv, w.tag);
   const shared = diffieHellman({
     privateKey: privKeyObject(id),
     publicKey: pubKeyObject(ephPub),
   });
   const kek = deriveKek(shared, ephPub, id.pub);
 
-  const d = createDecipheriv("aes-256-gcm", kek, ub64(w.iv));
+  const d = createDecipheriv("aes-256-gcm", kek, iv, { authTagLength: 16 });
   d.setAAD(id.pub);
-  d.setAuthTag(ub64(w.tag));
-  return Buffer.concat([d.update(ub64(w.ct)), d.final()]);
+  d.setAuthTag(tag);
+  const dek = Buffer.concat([d.update(ub64(w.ct, "wrap ciphertext")), d.final()]);
+  if (dek.length !== 32) throw new ValidationError("invalid unwrapped data key length");
+  return dek;
 }
 
 export const newDek = (): Buffer => randomBytes(32);
@@ -284,7 +336,7 @@ export const encodeSpk = (spk: Buffer): string => SPK_PREFIX + b64u(spk);
 export function decodeSpk(s: string): Buffer {
   const t = s.trim();
   if (!t.startsWith(SPK_PREFIX)) throw new ValidationError(`not a hush signing key: ${t.slice(0, 16)}…`);
-  const raw = ub64u(t.slice(SPK_PREFIX.length));
+  const raw = ub64u(t.slice(SPK_PREFIX.length), "signing key");
   if (raw.length !== 32) throw new ValidationError("a signing key is 32 bytes");
   return raw;
 }
@@ -344,8 +396,14 @@ export const encodeSePub = (pub: Buffer): string => SE_PREFIX + b64u(pub);
 export function decodeSePub(s: string): Buffer {
   const t = s.trim();
   if (!t.startsWith(SE_PREFIX)) throw new ValidationError(`not a hush enclave key: ${t.slice(0, 16)}…`);
-  const raw = ub64u(t.slice(SE_PREFIX.length));
+  const raw = ub64u(t.slice(SE_PREFIX.length), "enclave key");
   if (raw.length !== 65 || raw[0] !== 0x04) throw new ValidationError("an enclave key is a 65-byte uncompressed P-256 point");
+  // Verify the point actually lies on P-256 so an off-curve key fails on load rather than mid-rotation.
+  try {
+    p256Public(raw);
+  } catch {
+    throw new ValidationError("enclave key is not a valid P-256 point");
+  }
   return raw;
 }
 
@@ -378,11 +436,183 @@ export function wrapDekP256(dek: Buffer, recipientPub: Buffer): SeWrap {
 
 /** Open an enclave wrap, given the shared secret the enclave agreed with `wrap.epk`. */
 export function unwrapDekP256(wrap: SeWrap, shared: Buffer, recipientPub: Buffer): Buffer {
-  const kek = deriveSeKek(shared, ub64(wrap.epk), recipientPub);
-  const d = createDecipheriv("aes-256-gcm", kek, ub64(wrap.iv));
+  const ephPub = ub64(wrap.epk, "ephemeral P-256 key");
+  if (ephPub.length !== 65 || ephPub[0] !== 0x04) throw new ValidationError("invalid ephemeral P-256 key");
+  const { iv, tag } = checkedIvTag(wrap.iv, wrap.tag);
+  const kek = deriveSeKek(shared, ephPub, recipientPub);
+  const d = createDecipheriv("aes-256-gcm", kek, iv, { authTagLength: 16 });
   d.setAAD(recipientPub);
-  d.setAuthTag(ub64(wrap.tag));
-  return Buffer.concat([d.update(ub64(wrap.ct)), d.final()]);
+  d.setAuthTag(tag);
+  const dek = Buffer.concat([d.update(ub64(wrap.ct, "enclave wrap ciphertext")), d.final()]);
+  if (dek.length !== 32) throw new ValidationError("invalid unwrapped data key length");
+  return dek;
 }
 
 export const seFingerprint = (pub: Buffer): string => createHash("sha256").update(pub).digest("hex").slice(0, 16);
+
+// ------------------------------------------- Post-Quantum Hybrid (IETF X-Wing)
+//
+// IETF draft-connolly-cfrg-xwing-kem: hybrid KEM combining FIPS 203 ML-KEM-768
+// and X25519 via the standard SHA3-256 combiner with label `\.//^\`.
+//
+//   - Public key:   ek_M (1184 B) || pk_X (32 B) = 1216 bytes (`hush_pq_…`)
+//   - Secret seed:  32 bytes (`hush_pqsk_…`), expanded via SHAKE256 into
+//                   ML-KEM-768 (d, z) + X25519 sk_X (so the secret fits in a
+//                   keychain entry or env var just like X25519!).
+//   - Ciphertext:   ct_M (1088 B) || ct_X (32 B) = 1120 bytes
+//   - Shared key:   SHA3-256(ss_M || ss_X || ct_X || pk_X || "\.//^\")
+
+export const PQ_PK_PREFIX = "hush_pq_";
+export const PQ_SK_PREFIX = "hush_pqsk_";
+export const XWING_PUB_BYTES = MLKEM768_EK_BYTES + 32; // 1216
+export const XWING_CT_BYTES = MLKEM768_CT_BYTES + 32; // 1120
+const XWING_LABEL = Buffer.from("\\.//^\\", "ascii"); // 0x5c 2e 2f 2f 5e 5c
+const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
+
+export interface PqIdentity {
+  /** 32-byte X-Wing master seed. */
+  seed: Buffer;
+  /** 1216-byte X-Wing public key (`ek_M || pk_X`). */
+  pub: Buffer;
+}
+
+/** A data key wrapped under an X-Wing (`ML-KEM-768 + X25519`) hybrid KEM. */
+export interface PqWrap extends Sealed {
+  pq: "xwing";
+  /** Base64 of 1120-byte X-Wing KEM ciphertext (`ct_M || ct_X`). */
+  kem: string;
+}
+
+function expandXWingSeed(seed: Buffer): {
+  ekM: Buffer;
+  dkM: Buffer;
+  xPriv: KeyObject;
+  pkX: Buffer;
+  pub: Buffer;
+} {
+  if (seed.length !== 32) throw new ValidationError("X-Wing seed must be 32 bytes");
+  const expanded = createHash("shake256", { outputLength: 96 }).update(seed).digest();
+  const d = expanded.subarray(0, 32);
+  const z = expanded.subarray(32, 64);
+  const skX = expanded.subarray(64, 96);
+  const { ek: ekM, dk: dkM } = mlkem768KeyGenFromSeed(d, z);
+  const xPriv = createPrivateKey({ key: Buffer.concat([X25519_PKCS8_PREFIX, skX]), format: "der", type: "pkcs8" });
+  const xJwk = createPublicKey(xPriv).export({ format: "jwk" }) as { x: string };
+  const pkX = ub64u(xJwk.x);
+  return { ekM, dkM, xPriv, pkX, pub: Buffer.concat([ekM, pkX]) };
+}
+
+function xwingCombiner(ssM: Buffer, ssX: Buffer, ctX: Buffer, pkX: Buffer): Buffer {
+  return createHash("sha3-256")
+    .update(ssM)
+    .update(ssX)
+    .update(ctX)
+    .update(pkX)
+    .update(XWING_LABEL)
+    .digest();
+}
+
+export function pqIdentityFromSeed(seed: Buffer): PqIdentity {
+  const { pub } = expandXWingSeed(seed);
+  return { seed: Buffer.from(seed), pub };
+}
+
+export function generatePqIdentity(): PqIdentity {
+  return pqIdentityFromSeed(randomBytes(32));
+}
+
+export const encodePqPub = (pub: Buffer): string => PQ_PK_PREFIX + b64u(pub);
+
+export function decodePqPub(s: string): Buffer {
+  const t = s.trim();
+  if (!t.startsWith(PQ_PK_PREFIX)) throw new ValidationError(`not a hush post-quantum public key: ${t.slice(0, 16)}…`);
+  const raw = ub64u(t.slice(PQ_PK_PREFIX.length), "post-quantum public key");
+  if (raw.length !== XWING_PUB_BYTES) {
+    throw new ValidationError(`post-quantum public key must be ${XWING_PUB_BYTES} bytes`);
+  }
+  try {
+    validateMlkem768Ek(raw.subarray(0, MLKEM768_EK_BYTES));
+  } catch {
+    throw new ValidationError("post-quantum public key failed ML-KEM-768 modulus validation");
+  }
+  return raw;
+}
+
+export const encodePqSecret = (pq: PqIdentity): string => PQ_SK_PREFIX + b64u(pq.seed);
+
+export function decodePqSecret(s: string): PqIdentity {
+  const t = s.trim();
+  if (!t.startsWith(PQ_SK_PREFIX)) throw new ValidationError("not a hush post-quantum secret key");
+  const seed = ub64u(t.slice(PQ_SK_PREFIX.length), "post-quantum secret key");
+  if (seed.length !== 32) throw new ValidationError("post-quantum secret key seed must be 32 bytes");
+  return pqIdentityFromSeed(seed);
+}
+
+export const isPqRecipient = (s: string): boolean => s.trim().startsWith(PQ_PK_PREFIX);
+
+export const pqFingerprint = (pub: Buffer): string =>
+  createHash("sha256").update(pub).digest("hex").slice(0, 16);
+
+export function signerForPqIdentity(pq: PqIdentity): Signer {
+  const seed = Buffer.from(hkdfSync("sha256", pq.seed, Buffer.from("hush/v4"), Buffer.from("hush/v4/signing"), 32));
+  return signerFromSeed(seed);
+}
+
+export function wrapDekPq(dek: Buffer, recipientPub: Buffer): PqWrap {
+  if (recipientPub.length !== XWING_PUB_BYTES) {
+    throw new ValidationError(`post-quantum public key must be ${XWING_PUB_BYTES} bytes`);
+  }
+  const ekM = recipientPub.subarray(0, MLKEM768_EK_BYTES);
+  const pkX = recipientPub.subarray(MLKEM768_EK_BYTES, XWING_PUB_BYTES);
+
+  const { ct: ctM, ss: ssM } = mlkem768Encapsulate(ekM);
+  const ephX = generateKeyPairSync("x25519");
+  const ctX = ub64u((ephX.publicKey.export({ format: "jwk" }) as { x: string }).x);
+  const ssX = diffieHellman({ privateKey: ephX.privateKey, publicKey: pubKeyObject(pkX) });
+
+  const kem = Buffer.concat([ctM, ctX]);
+  const ss = xwingCombiner(ssM, ssX, ctX, pkX);
+  const kek = Buffer.from(hkdfSync("sha256", ss, kem, Buffer.from("hush/v4/pq-kek"), 32));
+  const aad = createHash("sha256").update(recipientPub).digest();
+  try {
+    const iv = randomBytes(12);
+    const c = createCipheriv("aes-256-gcm", kek, iv);
+    c.setAAD(aad);
+    const ct = Buffer.concat([c.update(dek), c.final()]);
+    return { pq: "xwing", kem: b64(kem), iv: b64(iv), ct: b64(ct), tag: b64(c.getAuthTag()) };
+  } finally {
+    ssM.fill(0);
+    ssX.fill(0);
+    ss.fill(0);
+    kek.fill(0);
+  }
+}
+
+export function unwrapDekPq(w: PqWrap, pq: PqIdentity): Buffer {
+  if (w.pq !== "xwing") throw new ValidationError(`unsupported post-quantum wrap "${String((w as { pq?: unknown }).pq)}"`);
+  const kem = ub64(w.kem, "X-Wing ciphertext");
+  if (kem.length !== XWING_CT_BYTES) throw new ValidationError("invalid X-Wing ciphertext length");
+  const { iv, tag } = checkedIvTag(w.iv, w.tag);
+  const { dkM, xPriv, pkX, pub } = expandXWingSeed(pq.seed);
+  const ctM = kem.subarray(0, MLKEM768_CT_BYTES);
+  const ctX = kem.subarray(MLKEM768_CT_BYTES, XWING_CT_BYTES);
+  const ssM = mlkem768Decapsulate(dkM, ctM);
+  const ssX = diffieHellman({ privateKey: xPriv, publicKey: pubKeyObject(ctX) });
+  const ss = xwingCombiner(ssM, ssX, ctX, pkX);
+  const kek = Buffer.from(hkdfSync("sha256", ss, kem, Buffer.from("hush/v4/pq-kek"), 32));
+  const aad = createHash("sha256").update(pub).digest();
+  try {
+    const d = createDecipheriv("aes-256-gcm", kek, iv, { authTagLength: 16 });
+    d.setAAD(aad);
+    d.setAuthTag(tag);
+    const dek = Buffer.concat([d.update(ub64(w.ct, "PQ wrap ciphertext")), d.final()]);
+    if (dek.length !== 32) throw new ValidationError("invalid unwrapped data key length");
+    return dek;
+  } finally {
+    dkM.fill(0);
+    ssM.fill(0);
+    ssX.fill(0);
+    ss.fill(0);
+    kek.fill(0);
+  }
+}

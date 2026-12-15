@@ -71,7 +71,7 @@ function renderAgent(page){
     ?(S.policy.biometryAvailable&&S.policy.biometry!=="off"?"Prompts use your fingerprint.":"Prompts appear as a dialog on this screen, with a code that also shows in the agent's transcript.")
     :null;
   page.append(h("section",{class:"section"},h("div",{class:"sechead"},h("div",null,h("h2",null,"Ask me first before…"),
-    h("p",{text:"Written to .hush/policy.json, so the team gets the same rules. In your own terminal nothing is blocked outright — risky commands just say so in the prompt."}))),
+    h("p",{text:"Saved on this machine for this project (~/.hush/policy.json), so a repository cannot turn approvals off. In your own terminal nothing is blocked outright — risky commands just say so in the prompt."}))),
     S.policy.promptAvailable?null:h("div",{class:"banner warn",style:"margin-bottom:12px"},icon("alert"),h("span",{text:"Nothing on this machine can show a prompt (no desktop dialog or fingerprint reader), so anything switched on below is refused."})),
     sw,how?h("p",{class:"muted",style:"font-size:13px;margin:10px 2px 0",text:how}):null));
 }

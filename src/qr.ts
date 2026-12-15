@@ -299,22 +299,37 @@ export function qrMatrix(text: string, ecc: Ecc = "M", forceMask?: number): bool
 }
 
 /**
- * For a terminal: two modules per character with half blocks, and a quiet zone.
- * Light modules are drawn in the text colour and dark ones left as background,
- * which is the right way round on the dark terminals most people use.
+ * Detect a light-background terminal via `COLORFGBG` (e.g. `0;15` or `0;7`,
+ * where the trailing ANSI colour index is light). Defaults to false (dark
+ * terminal, the common default).
  */
-export function qrToTerminal(text: string, ecc: Ecc = "M", quiet = 2): string {
+export function qrShouldInvert(env: Record<string, string | undefined> = process.env): boolean {
+  const raw = env.COLORFGBG;
+  if (!raw) return false;
+  const parts = raw.split(";");
+  const bg = Number(parts[parts.length - 1]);
+  return Number.isInteger(bg) && bg >= 7 && bg !== 8;
+}
+
+/**
+ * For a terminal: two modules per character with half blocks, and a quiet zone.
+ * By default light modules are drawn in the foreground colour and dark ones
+ * left as background (for dark terminals). Pass `invert = true` on light
+ * terminals so dark modules are drawn in the foreground colour instead.
+ */
+export function qrToTerminal(text: string, ecc: Ecc = "M", quiet = 2, invert = false): string {
   const core = qrMatrix(text, ecc);
   const n = core.length + quiet * 2;
-  const light = (x: number, y: number) => {
+  const fg = (x: number, y: number) => {
     const cx = x - quiet, cy = y - quiet;
-    return cx < 0 || cy < 0 || cx >= core.length || cy >= core.length || !core[cy][cx];
+    const isDark = cx >= 0 && cy >= 0 && cx < core.length && cy < core.length && core[cy][cx];
+    return invert ? isDark : !isDark;
   };
   const lines: string[] = [];
   for (let y = 0; y < n; y += 2) {
     let line = "";
     for (let x = 0; x < n; x++) {
-      const top = light(x, y), bottom = y + 1 < n ? light(x, y + 1) : false;
+      const top = fg(x, y), bottom = y + 1 < n ? fg(x, y + 1) : false;
       line += top && bottom ? "█" : top ? "▀" : bottom ? "▄" : " ";
     }
     lines.push(line);

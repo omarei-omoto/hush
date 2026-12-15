@@ -12,17 +12,19 @@
  * returned by any MCP tool.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import {
   generateIdentity, encodeSecret, decodeSecret, encodePub, encodeSePub, signerForIdentity, signerFromSeed,
-  type Identity, type Opener, type Signer,
+  PQ_SK_PREFIX, generatePqIdentity, encodePqSecret, decodePqSecret, encodePqPub, signerForPqIdentity,
+  type Identity, type Opener, type PqIdentity, type Signer,
 } from "./crypto.ts";
 import { ageIdentityPath, recipientsForIdentity, ageAvailable } from "./age.ts";
-import { powershellPath, restrictToOwner } from "./platform.ts";
+import { powershellPath, restrictToOwner, scrubbedSystemEnv } from "./platform.ts";
 import { loadEnclaveIdentity } from "./enclave.ts";
+import { writeFileAtomic } from "./vault-files.ts";
 
 /**
  * Resolved per call. As a module constant this captured HUSH_HOME at import,
@@ -31,23 +33,45 @@ import { loadEnclaveIdentity } from "./enclave.ts";
  */
 export const hushHome = (): string => process.env.HUSH_HOME || join(homedir(), ".hush");
 const identityFile = (): string => join(hushHome(), "identity");
+const pqIdentityFile = (): string => join(hushHome(), "pq-identity");
 const KEYCHAIN_SERVICE = "hush-identity";
+
+/** /usr/bin/secret-tool or /bin/secret-tool, only if root-owned and a D-Bus session exists. */
+function trustedSecretTool(): string | null {
+  if (platform() !== "linux" || !process.env.DBUS_SESSION_BUS_ADDRESS) return null;
+  for (const p of ["/usr/bin/secret-tool", "/bin/secret-tool"]) {
+    try {
+      const st = statSync(p);
+      if (st.isFile() && st.uid === 0 && (st.mode & 0o022) === 0) return p;
+    } catch { /* not here */ }
+  }
+  return null;
+}
 
 /**
  * HUSH_NO_KEYCHAIN=1 keeps the key in a file instead of the OS keychain — for
- * Linux, CI images, and anyone who would rather manage the file themselves. It
- * is also the seam that lets the migration's failure path be tested, which
- * matters because that path is the only one in hush that can destroy a key.
+ * CI images, headless servers, and anyone who would rather manage the file
+ * themselves. It is also the seam that lets the migration's failure path be
+ * tested, which matters because that path is the only one in hush that can
+ * destroy a key.
  */
 const keychainUsable = (): boolean =>
-  (platform() === "darwin" || platform() === "win32") && process.env.HUSH_NO_KEYCHAIN !== "1";
+  process.env.HUSH_NO_KEYCHAIN !== "1" &&
+  (platform() === "darwin" || platform() === "win32" || (platform() === "linux" && Boolean(trustedSecretTool())));
 
 /** What the secure store is called here, for `hush doctor` and the ladder. */
-export const storeLabel = (): string => (platform() === "win32" ? "Windows DPAPI" : "macOS Keychain");
+export const storeLabel = (): string =>
+  platform() === "win32"
+    ? "Windows DPAPI"
+    : platform() === "darwin"
+      ? "macOS Keychain"
+      : platform() === "linux" && trustedSecretTool()
+        ? "Linux Secret Service"
+        : "OS keychain";
 
 /** Whether an identity's source is the OS's secure store rather than a loose file. */
 export const isSecureStore = (source: string | undefined): boolean =>
-  source === "macOS Keychain" || source === "Windows DPAPI";
+  source === "macOS Keychain" || source === "Windows DPAPI" || source === "Linux Secret Service";
 
 // ------------------------------------------------------------ Windows DPAPI
 //
@@ -74,6 +98,7 @@ function powershell(script: string, input: string): string | null {
     input,
     encoding: "utf8",
     windowsHide: true,
+    env: scrubbedSystemEnv("windows-ps"),
     stdio: ["pipe", "pipe", "ignore"],
   });
   return r.status === 0 ? r.stdout : null;
@@ -90,19 +115,74 @@ function dpapiSet(account: string, secret: string): boolean {
   const sealed = powershell(DPAPI_PROTECT, secret);
   if (!sealed) return false;
   mkdirSync(hushHome(), { recursive: true, mode: 0o700 });
-  writeFileSync(dpapiFile(account), sealed.trim(), { mode: 0o600 });
-  restrictToOwner(dpapiFile(account));
+  const file = dpapiFile(account);
+  writeFileAtomic(file, sealed.trim(), 0o600);
+  if (!restrictToOwner(file)) return false;
   return dpapiGet(account) === secret;
+}
+
+/** Test seam (in-process only, never an env var) for inspecting `security` invocations without touching the real Keychain. */
+let securityOverride: string | null = null;
+export function setSecurityBinaryForTests(path: string | null): void {
+  securityOverride = path;
+}
+
+/** /usr/bin/security, only if it is a root-owned file nobody else can write. */
+function trustedSecurity(): string | null {
+  if (securityOverride) return securityOverride;
+  const p = "/usr/bin/security";
+  try {
+    const st = statSync(p);
+    if (!st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0) return null;
+    return p;
+  } catch {
+    return null;
+  }
+}
+
+const SAFE_KEYCHAIN_ACCOUNT = /^[A-Za-z0-9_.-]{1,64}$/;
+
+function secretToolGet(account: string): string | null {
+  const tool = trustedSecretTool();
+  if (!tool || !SAFE_KEYCHAIN_ACCOUNT.test(account)) return null;
+  try {
+    const out = execFileSync(tool, ["lookup", "service", KEYCHAIN_SERVICE, "account", account], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+function secretToolSet(account: string, secret: string): boolean {
+  const tool = trustedSecretTool();
+  if (!tool || !SAFE_KEYCHAIN_ACCOUNT.test(account)) return false;
+  try {
+    const r = spawnSync(
+      tool,
+      ["store", `--label=hush identity (${account})`, "service", KEYCHAIN_SERVICE, "account", account],
+      { input: secret, encoding: "utf8", stdio: ["pipe", "ignore", "pipe"] },
+    );
+    if (r.status !== 0) return false;
+    return secretToolGet(account) === secret;
+  } catch {
+    return false;
+  }
 }
 
 function keychainGet(account: string): string | null {
   if (!keychainUsable()) return null;
   if (platform() === "win32") return dpapiGet(account);
+  if (platform() === "linux") return secretToolGet(account);
+  const sec = trustedSecurity();
+  if (!sec || !SAFE_KEYCHAIN_ACCOUNT.test(account)) return null;
   try {
     return execFileSync(
-      "security",
+      sec,
       ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+      { encoding: "utf8", env: securityOverride ? process.env : scrubbedSystemEnv("macos-helper"), stdio: ["ignore", "pipe", "ignore"] },
     ).trim();
   } catch {
     return null;
@@ -112,23 +192,67 @@ function keychainGet(account: string): string | null {
 function keychainSet(account: string, secret: string): boolean {
   if (!keychainUsable()) return false;
   if (platform() === "win32") return dpapiSet(account, secret);
+  if (platform() === "linux") return secretToolSet(account, secret);
+  const sec = trustedSecurity();
+  if (!sec || !SAFE_KEYCHAIN_ACCOUNT.test(account)) return false;
   try {
-    // `-w` with no value makes security read the password from stdin. Passing
-    // it as an argument would expose the private key in the process table to
-    // every other process on the machine for the life of the call.
-    execFileSync(
-      "security",
-      ["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
-      { input: secret, stdio: ["pipe", "ignore", "ignore"] },
-    );
-    return true;
+    // Use `security -i` (interactive command mode on stdin) with `-X <hex>` so:
+    // 1. the secret never appears in argv / `ps`;
+    // 2. `security` never opens `/dev/tty` via getpass() (which `-w` with no
+    //    argument does — hanging interactively and failing non-interactively);
+    // 3. hex encoding avoids any quoting/escaping ambiguity.
+    const hex = Buffer.from(secret, "utf8").toString("hex");
+    const cmd = `add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${account} -X ${hex}\n`;
+    const r = spawnSync(sec, ["-i"], {
+      input: cmd,
+      encoding: "utf8",
+      env: securityOverride ? process.env : scrubbedSystemEnv("macos-helper"),
+      stdio: ["pipe", "ignore", "pipe"],
+    });
+    if (r.status !== 0) return false;
+    return keychainGet(account) === secret;
   } catch {
     return false;
   }
 }
 
-function readFileIdentity(path: string): Identity {
-  return decodeSecret(readFileSync(path, "utf8"));
+function readFileIdentity(path: string): { id?: Identity; pq?: PqIdentity } {
+  const raw = readFileSync(path, "utf8").trim();
+  if (raw.startsWith(PQ_SK_PREFIX)) return { pq: decodePqSecret(raw) };
+  return { id: decodeSecret(raw) };
+}
+
+/** Load this machine's post-quantum X-Wing identity if present (keychain "pq" or ~/.hush/pq-identity). */
+export function loadPqIdentity(): { pq: PqIdentity; source: string } | null {
+  const fromKc = keychainGet("pq");
+  if (fromKc?.startsWith(PQ_SK_PREFIX)) {
+    try {
+      return { pq: decodePqSecret(fromKc), source: storeLabel() };
+    } catch { /* fall through */ }
+  }
+  const file = pqIdentityFile();
+  if (existsSync(file)) {
+    try {
+      const raw = readFileSync(file, "utf8").trim();
+      if (raw.startsWith(PQ_SK_PREFIX)) return { pq: decodePqSecret(raw), source: file };
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+/** Create (or replace with `force`) this machine's post-quantum X-Wing (`ML-KEM-768 + X25519`) identity. */
+export function createPqIdentity(force = false): { pq: PqIdentity; source: string } {
+  if (!force && loadPqIdentity()) {
+    throw new Error("A post-quantum identity already exists. Pass --force to replace it.");
+  }
+  const pq = generatePqIdentity();
+  const encoded = encodePqSecret(pq);
+  if (keychainSet("pq", encoded)) return { pq, source: storeLabel() };
+  mkdirSync(hushHome(), { recursive: true, mode: 0o700 });
+  const file = pqIdentityFile();
+  writeFileAtomic(file, encoded + "\n", 0o600);
+  restrictToOwner(file);
+  return { pq, source: file };
 }
 
 export interface ResolvedIdentity extends Opener {
@@ -150,18 +274,24 @@ function loadAgeOpener(): { recipients: string[]; identityPath: string } | undef
 }
 
 export function loadIdentity(account = "default"): ResolvedIdentity | null {
-  const x25519 = ((): { id: Identity; source: string } | null => {
+  const software = ((): { id?: Identity; pq?: PqIdentity; source: string } | null => {
     if (process.env.HUSH_IDENTITY) {
-      return { id: decodeSecret(process.env.HUSH_IDENTITY), source: "$HUSH_IDENTITY" };
+      const raw = process.env.HUSH_IDENTITY.trim();
+      if (raw.startsWith(PQ_SK_PREFIX)) return { pq: decodePqSecret(raw), source: "$HUSH_IDENTITY (PQ X-Wing)" };
+      return { id: decodeSecret(raw), source: "$HUSH_IDENTITY" };
     }
     if (process.env.HUSH_IDENTITY_FILE) {
       const p = process.env.HUSH_IDENTITY_FILE;
       if (!existsSync(p)) throw new Error(`HUSH_IDENTITY_FILE not found: ${p}`);
-      return { id: readFileIdentity(p), source: `$HUSH_IDENTITY_FILE (${p})` };
+      const parsed = readFileIdentity(p);
+      return { ...parsed, source: `$HUSH_IDENTITY_FILE (${p})` };
     }
     const fromKeychain = keychainGet(account);
-    if (fromKeychain) return { id: decodeSecret(fromKeychain), source: storeLabel() };
-    if (existsSync(identityFile())) return { id: readFileIdentity(identityFile()), source: identityFile() };
+    if (fromKeychain) {
+      if (fromKeychain.startsWith(PQ_SK_PREFIX)) return { pq: decodePqSecret(fromKeychain), source: storeLabel() };
+      return { id: decodeSecret(fromKeychain), source: storeLabel() };
+    }
+    if (existsSync(identityFile())) return { ...readFileIdentity(identityFile()), source: identityFile() };
     return null;
   })();
 
@@ -181,10 +311,20 @@ export function loadIdentity(account = "default"): ResolvedIdentity | null {
   // A Secure Enclave identity, if this Mac has made one: only its public half
   // and the path of the sealed blob. Reading them wakes nothing.
   const se = platform() === "darwin" ? loadEnclaveIdentity() ?? undefined : undefined;
+  // Side-by-side post-quantum X-Wing identity when not overridden by HUSH_IDENTITY.
+  const sidePq = !process.env.HUSH_IDENTITY && !process.env.HUSH_IDENTITY_FILE ? loadPqIdentity() : null;
+  const pq = software?.pq ?? sidePq?.pq;
 
-  if (x25519) {
+  if (software?.id) {
     return Object.defineProperty(
-      { ...x25519.id, ...(se ? { se } : {}), source: x25519.source } as ResolvedIdentity,
+      { ...software.id, ...(pq ? { pq } : {}), ...(se ? { se } : {}), source: software.source } as ResolvedIdentity,
+      "age",
+      ageProp,
+    );
+  }
+  if (pq) {
+    return Object.defineProperty(
+      { pq, ...(se ? { se } : {}), source: software?.source ?? sidePq!.source } as ResolvedIdentity,
       "age",
       ageProp,
     );
@@ -216,10 +356,10 @@ export function createIdentity(account = "default", force = false): ResolvedIden
     return { ...id, source: storeLabel() };
   }
   mkdirSync(hushHome(), { recursive: true, mode: 0o700 });
-  writeFileSync(identityFile(), encoded, { mode: 0o600 });
-  chmodSync(identityFile(), 0o600);
-  restrictToOwner(identityFile());
-  return { ...id, source: identityFile() };
+  const file = identityFile();
+  writeFileAtomic(file, encoded, 0o600);
+  restrictToOwner(file);
+  return { ...id, source: file };
 }
 
 /**
@@ -329,7 +469,7 @@ export function migrateIdentityToKeychain(account = "default"): { ok: boolean; m
 
 /** How to show this identity to a human. An age identity shows its recipient. */
 export const publicKeyOf = (id: Opener): string =>
-  id.pub ? encodePub(id.pub) : id.se ? encodeSePub(id.se.pub) : (id.age?.recipients[0] ?? "(no identity)");
+  id.pub ? encodePub(id.pub) : id.pq ? encodePqPub(id.pq.pub) : id.se ? encodeSePub(id.se.pub) : (id.age?.recipients[0] ?? "(no identity)");
 
 // ------------------------------------------------------------------ signing
 
@@ -351,6 +491,7 @@ const signingFile = (): string => join(hushHome(), "signing-key");
  */
 export function signerFor(id: Opener, create = false): Signer | null {
   if (id.pub && id.priv) return signerForIdentity({ pub: id.pub, priv: id.priv });
+  if (id.pq) return signerForPqIdentity(id.pq);
   const stored = keychainGet("signing") ?? (existsSync(signingFile()) ? readFileSync(signingFile(), "utf8").trim() : null);
   if (stored?.startsWith(SSK_PREFIX)) {
     const seed = Buffer.from(stored.slice(SSK_PREFIX.length), "base64url");
@@ -360,9 +501,9 @@ export function signerFor(id: Opener, create = false): Signer | null {
   const encoded = SSK_PREFIX + randomBytes(32).toString("base64url");
   if (!keychainSet("signing", encoded)) {
     mkdirSync(hushHome(), { recursive: true, mode: 0o700 });
-    writeFileSync(signingFile(), encoded, { mode: 0o600 });
-    chmodSync(signingFile(), 0o600);
-    restrictToOwner(signingFile());
+    const file = signingFile();
+    writeFileAtomic(file, encoded, 0o600);
+    restrictToOwner(file);
   }
   return signerFor(id, false);
 }

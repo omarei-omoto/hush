@@ -34,8 +34,8 @@
  * A conflicted key keeps *our* side in the merged file and is listed, so the
  * file stays a working vault while the choice is made (`hush merge pick`).
  */
-import { sealValue, openValue, newDek, SCHEME_V3, type Opener } from "./crypto.ts";
-import { verifyHeader, setKeyCommit } from "./header.ts";
+import { sealValue, openValue, newDek, isSignedScheme, SCHEME_V4, type Opener } from "./crypto.ts";
+import { verifyHeader, headerOf, setKeyCommit, vaultKeyCommit } from "./header.ts";
 import { wrapFor } from "./vault-core.ts";
 import { Vault, type VaultFile, type SecretEntry, type EnvMeta, type DekWrap, type Recipient, type SetKey } from "./vault.ts";
 
@@ -95,6 +95,17 @@ class Side {
     if (this.id) {
       try {
         key = slot === "vault" ? this.vault.dekForReview(this.id) : this.vault.setKeyForReview(this.id, env!);
+        // Verify the unwrapped key matches the file's commitment when present, so a
+        // swapped wrap from an untrusted branch cannot plant values under an attacker key.
+        if (key) {
+          const expected = slot === "vault" ? this.data.dek.commit : this.data.setKeys?.[env!]?.commit;
+          if (expected) {
+            const actual = slot === "vault"
+              ? vaultKeyCommit(key, this.data.id, this.data.dek.generation)
+              : setKeyCommit(key, this.data.id, env!, this.data.setKeys![env!].generation);
+            if (actual !== expected) key = null;
+          }
+        }
       } catch {
         key = null;
       }
@@ -150,14 +161,57 @@ export function mergeVaults(
   const A = new Side(oursData, id, "ours");
   const B = new Side(theirsData, id, "theirs");
 
+  // ------------------------------------------------------------ trust & rollback
+  // Never downgrade an already-signed vault (v3 -> v2, v4 -> v3/v2) via merge.
+  const schemeVer = (s: string) => (s === SCHEME_V4 ? 4 : isSignedScheme(s) ? 3 : 2);
+  if (baseIsReal) {
+    const baseVer = schemeVer(O.data.scheme);
+    if (baseVer >= 3 && (schemeVer(A.data.scheme) < baseVer || schemeVer(B.data.scheme) < baseVer)) {
+      return refuse(`one branch downgraded a signed (${O.data.scheme}) vault — a merge will not drop signature coverage`);
+    }
+  }
+  const anySigned = isSignedScheme(O.data.scheme) || isSignedScheme(A.data.scheme) || isSignedScheme(B.data.scheme);
+  // On a signed vault, any header/membership/key change arriving from `theirs`
+  // must carry a valid signature from an admin already recognized by the base
+  // (or by `ours` when there is no common ancestor).
+  if (anySigned) {
+    const theirsChangedHeader = baseIsReal ? !same(headerOf(B.data), headerOf(O.data)) : !same(headerOf(B.data), headerOf(A.data));
+    if (theirsChangedHeader && isSignedScheme(B.data.scheme)) {
+      const checkB = verifyHeader(B.data);
+      if (!checkB.ok) {
+        return refuse(`the other branch changed who can read this vault without a valid admin signature (${checkB.why})`);
+      }
+      const trustAnchor = baseIsReal ? O.data.recipients : A.data.recipients;
+      const anchorAdmin = Object.hasOwn(trustAnchor, checkB.by) ? trustAnchor[checkB.by] : undefined;
+      const signerNow = B.data.recipients[checkB.by];
+      if (!anchorAdmin || anchorAdmin.role !== "admin" || anchorAdmin.ci === true || anchorAdmin.sets || (anchorAdmin.spk && anchorAdmin.spk !== signerNow?.spk)) {
+        return refuse("the other branch's membership or key change is not signed by an admin this branch already trusts");
+      }
+    } else if (theirsChangedHeader) {
+      return refuse("the other branch changed who can read this vault without a valid admin signature");
+    }
+    const oursChangedHeader = baseIsReal && !same(headerOf(A.data), headerOf(O.data));
+    if (oursChangedHeader && isSignedScheme(A.data.scheme)) {
+      const checkA = verifyHeader(A.data);
+      if (!checkA.ok) {
+        return refuse(`this branch changed who can read this vault without a valid admin signature (${checkA.why})`);
+      }
+    }
+  }
+
   // ------------------------------------------------------------ structure
   const gO = O.data.dek.generation;
   const gA = A.data.dek.generation;
   const gB = B.data.dek.generation;
+  if (baseIsReal && (gA < gO || gB < gO)) {
+    return refuse(
+      `one branch rolled the vault key backwards (base generation ${gO}, ours ${gA}, theirs ${gB}) — a merge will not revert a key rotation or revocation`,
+    );
+  }
   // With no common ancestor (the file was created on both branches), the
   // branch further along in key generations leads.
-  const rotatedA = baseIsReal ? gA !== gO : gA > gB;
-  const rotatedB = baseIsReal ? gB !== gO : gB > gA;
+  const rotatedA = baseIsReal ? gA > gO : gA > gB;
+  const rotatedB = baseIsReal ? gB > gO : gB > gA;
 
   let lead: Side; // the side whose vault key the result keeps
   let other: Side;
@@ -206,6 +260,11 @@ export function mergeVaults(
   }
   for (const fp of removedByOther) {
     if (!rotation) {
+      if (Object.hasOwn(lead.data.dek.wraps, fp)) {
+        return refuse(
+          `member "${O.data.recipients[fp]?.name ?? fp}" was removed on one branch without rotating the vault key — remove them with \`hush team rm\` so the key is rotated`,
+        );
+      }
       delete recipients[fp];
       delete wraps[fp];
     }
@@ -231,7 +290,7 @@ export function mergeVaults(
       if (a && b && !same(a, b)) {
         if (same(a, o)) recipients[fp] = b;
         else if (same(b, o)) recipients[fp] = a;
-        else result.notes.push(`member ${a.name} was edited on both branches; kept this branch's record`);
+        else result.notes.push(`member ${a.name} was edited on both branches; kept ${lead === B ? "the other" : "this"} branch's record`);
       }
     }
 
@@ -260,8 +319,12 @@ export function mergeVaults(
     const resultSets = new Map<string, { gen: number; keep: Side | null; key: () => Buffer }>();
     const restrictedEnvs = new Set([...Object.keys(A.data.setKeys ?? {}), ...Object.keys(B.data.setKeys ?? {})]);
     for (const env of restrictedEnvs) {
+      const ko = O.data.setKeys?.[env];
       const ka = A.data.setKeys?.[env];
       const kb = B.data.setKeys?.[env];
+      if (baseIsReal && ko && ((ka && ka.generation < ko.generation) || (kb && kb.generation < ko.generation))) {
+        return refuse(`one branch rolled the key of restricted set "${env}" backwards (base generation ${ko.generation})`);
+      }
       const source: Side = !ka ? B : !kb ? A : kb.generation > ka.generation ? B : ka.generation > kb.generation ? A : lead === B ? B : A;
       const src = source.data.setKeys![env];
       const who = entitled(env);
@@ -326,7 +389,7 @@ export function mergeVaults(
       const fromRestricted = Boolean(from.data.setKeys?.[env]);
       // Kept byte for byte when it is already sealed under the result's key.
       if (from === t.side && fromRestricted === t.set && e.gen === t.gen) return e;
-      if (!t.set && !fromRestricted && !rotation && from.data.dek.generation === t.gen && e.gen === t.gen) return e;
+      if (!t.set && !fromRestricted && !rotation && from.data.dek.generation === t.gen && same(from.data.dek.commit, lead.data.dek.commit) && e.gen === t.gen) return e;
       if (t.set && t.side && fromRestricted && same(from.data.setKeys?.[env]?.commit, setKeys[env].commit) && e.gen === t.gen) return e;
       const p = from.plain(env, key);
       if (!p) throw new MergeNeedsIdentity(`${env}/${key} has to be re-sealed under the newer key`);
@@ -427,7 +490,7 @@ export function mergeVaults(
     if (Object.keys(setKeys).length) data.setKeys = setKeys;
 
     // ------------------------------------------------------------ signature
-    if (data.scheme === SCHEME_V3) {
+    if (isSignedScheme(data.scheme)) {
       // A branch's signature still holds if the merged header is exactly that
       // branch's — the common case, where only values differed.
       for (const sig of [lead.data.signature, other.data.signature]) {

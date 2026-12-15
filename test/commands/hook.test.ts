@@ -25,8 +25,7 @@ function emittedHook(): string {
 test("hush hook nu emits structured exports and filters invalid names", () => {
   const hook = emittedHook();
   assert.match(hook, /\$env\.config\.hooks\.env_change\.PWD/);
-  assert.match(hook, /hush export --names/);
-  assert.match(hook, /hush export --format json/);
+  assert.match(hook, /hush hook-env nu/);
   assert.ok(hook.includes("^[A-Za-z_][A-Za-z0-9_]*$"), "valid environment names are filtered");
   assert.match(hook, /load-env/);
   assert.doesNotMatch(hook, /\beval\b/i);
@@ -63,12 +62,11 @@ test("Nushell hook loads and removes only valid names without evaluating values"
     writeFileSync(fakeHush, [
       "#!/usr/bin/env node",
       "const [command, ...args] = process.argv.slice(2);",
-      "if (command === \"root\") {",
-      "  process.stdout.write((process.env.MOCK_HUSH_ROOT ?? \"\") + \"\\n\");",
-      "} else if (command === \"export\" && args[0] === \"--names\") {",
-      "  process.stdout.write(\"SAFE_KEY\\nBAD;NAME\\n\");",
-      "} else if (command === \"export\" && args[0] === \"--format\" && args[1] === \"json\") {",
-      "  process.stdout.write(" + JSON.stringify(secrets) + " + \"\\n\");",
+      "if (command === \"hook-env\" && args[0] === \"nu\") {",
+      "  const root = process.env.MOCK_HUSH_ROOT ?? \"\";",
+      "  const secrets = " + secrets + ";",
+      "  const keys = root ? [\"SAFE_KEY\", \"BAD;NAME\"] : [];",
+      "  process.stdout.write(JSON.stringify({ root, keys, secrets: root ? secrets : {} }) + \"\\n\");",
       "} else {",
       "  process.exitCode = 2;",
       "}",

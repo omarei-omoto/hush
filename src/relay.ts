@@ -41,7 +41,7 @@ import {
   createCipheriv, createDecipheriv, createHash, createHmac, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes,
   timingSafeEqual, createPrivateKey, createPublicKey, type KeyObject,
 } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hostname } from "node:os";
 import {
@@ -51,6 +51,7 @@ import {
 import { hushHome } from "./identity.ts";
 import { restrictToOwner } from "./platform.ts";
 import { parseJson } from "./json.ts";
+import { writeFileAtomic } from "./vault-files.ts";
 
 export const RELAY_PROTOCOL = "hush/relay/v1";
 /** A request is answered within this, or not at all; the relay keeps nothing longer. */
@@ -77,10 +78,7 @@ const peersFile = (): string => join(relayDir(), "peers.json");
 
 function writePrivate(path: string, text: string): void {
   mkdirSync(relayDir(), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, text, { mode: 0o600 });
-  chmodSync(tmp, 0o600);
-  renameSync(tmp, path);
+  writeFileAtomic(path, text, 0o600);
   restrictToOwner(path);
 }
 
@@ -154,8 +152,19 @@ export function approversFor(login?: string): Peer[] {
 
 export function savePeer(peer: Peer): void {
   // A new pairing with the same device (same signing key) replaces the old one.
-  const rest = loadPeers().filter((p) => !(p.kind === peer.kind && (p.spk === peer.spk || p.name === peer.name)));
-  writePrivate(peersFile(), JSON.stringify([...rest, peer], null, 2) + "\n");
+  // A different device claiming the same name gets a suffix rather than evicting it.
+  const rest = loadPeers().filter((p) => !(p.kind === peer.kind && p.spk === peer.spk));
+  let name = peer.name;
+  if (rest.some((p) => p.kind === peer.kind && p.name === name)) {
+    for (let n = 2; ; n++) {
+      const candidate = `${peer.name}-${n}`;
+      if (!rest.some((p) => p.kind === peer.kind && p.name === candidate)) {
+        name = candidate;
+        break;
+      }
+    }
+  }
+  writePrivate(peersFile(), JSON.stringify([...rest, { ...peer, name }], null, 2) + "\n");
 }
 
 export function removePeer(name: string): Peer | null {
@@ -302,12 +311,17 @@ export function seal(plaintext: Buffer, recipient: Buffer): string {
 export function unseal(text: string, me: Identity): Buffer | null {
   try {
     const s = parseJson(text) as Sealed;
-    if (s.v !== 1) return null;
+    if (!s || s.v !== 1 || typeof s.epk !== "string" || typeof s.iv !== "string" || typeof s.ct !== "string" || typeof s.tag !== "string") {
+      return null;
+    }
     const epk = ub64u(s.epk);
+    const iv = ub64u(s.iv);
+    const tag = ub64u(s.tag);
+    if (epk.length !== 32 || iv.length !== 12 || tag.length !== 16) return null;
     const shared = diffieHellman({ privateKey: xPrivate(me.priv), publicKey: xPublic(epk) });
-    const d = createDecipheriv("aes-256-gcm", kek(shared, epk, me.pub), ub64u(s.iv));
+    const d = createDecipheriv("aes-256-gcm", kek(shared, epk, me.pub), iv, { authTagLength: 16 });
     d.setAAD(aadFor(me.pub));
-    d.setAuthTag(ub64u(s.tag));
+    d.setAuthTag(tag);
     return Buffer.concat([d.update(ub64u(s.ct)), d.final()]);
   } catch {
     return null;
@@ -470,19 +484,30 @@ export interface RelayTransport {
   read(relay: string, box: string, after: number, waitSeconds: number, signal?: AbortSignal): Promise<{ messages: BoxMessage[]; next: number }>;
 }
 
+const MAX_RELAY_RESPONSE_BYTES = 4 * 1024 * 1024;
+
 export const httpTransport: RelayTransport = {
   async post(relay, box, body) {
     const r = await fetch(`${checkRelayUrl(relay)}/v1/boxes/${box}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ body }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
     });
     if (!r.ok) throw new Error(`the relay refused the message (${r.status})`);
   },
   async read(relay, box, after, waitSeconds, signal) {
-    const r = await fetch(`${checkRelayUrl(relay)}/v1/boxes/${box}?after=${after}&wait=${waitSeconds}`, { signal });
+    const timeout = AbortSignal.timeout((Math.max(0, waitSeconds) + 15) * 1000);
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const r = await fetch(`${checkRelayUrl(relay)}/v1/boxes/${box}?after=${after}&wait=${waitSeconds}`, {
+      redirect: "error",
+      signal: combined,
+    });
     if (!r.ok) throw new Error(`the relay did not answer (${r.status})`);
-    const data = (await r.json()) as { messages?: BoxMessage[]; next?: number };
+    const raw = await r.text();
+    if (Buffer.byteLength(raw) > MAX_RELAY_RESPONSE_BYTES) throw new Error("the relay response exceeded the size limit");
+    const data = parseJson(raw) as { messages?: BoxMessage[]; next?: number };
     const messages = Array.isArray(data.messages) ? data.messages.filter((m) => typeof m?.body === "string" && Number.isInteger(m.seq)) : [];
     return { messages, next: Number.isInteger(data.next) ? (data.next as number) : after };
   },
@@ -522,17 +547,20 @@ export async function relayApprove(
   const t = currentTransport();
   const pending: { approver: Peer; request: RelayRequest; hash: string; after: number }[] = [];
   const failures: string[] = [];
-  for (const approver of approvers) {
-    try {
-      // Where the answer box stands now: an answer can only come after the request.
-      const { next } = await t.read(approver.relay, approver.toRequester, -1, 0);
-      const made = makeRequest(device, approver, { ...fields, timeoutMs });
-      await t.post(approver.relay, approver.toApprover, made.wire);
-      pending.push({ approver, request: made.request, hash: made.hash, after: next });
-    } catch (e) {
-      failures.push(`${approver.name}: ${(e as Error).message}`);
-    }
-  }
+  const initSignal = AbortSignal.timeout(Math.min(10_000, Math.max(1000, deadline - Date.now())));
+  await Promise.all(
+    approvers.map(async (approver) => {
+      try {
+        // Where the answer box stands now: an answer can only come after the request.
+        const { next } = await t.read(approver.relay, approver.toRequester, -1, 0, initSignal);
+        const made = makeRequest(device, approver, { ...fields, timeoutMs });
+        await t.post(approver.relay, approver.toApprover, made.wire);
+        pending.push({ approver, request: made.request, hash: made.hash, after: next });
+      } catch (e) {
+        failures.push(`${approver.name}: ${(e as Error).message}`);
+      }
+    }),
+  );
   if (!pending.length) return { decision: "deny", note: `no relay reachable — ${failures.join("; ")}` };
 
   const controller = new AbortController();

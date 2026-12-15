@@ -19,8 +19,8 @@ to the latest release only.
 
 | Version | Supported |
 |---|---|
-| 0.9.x | yes |
-| < 0.9 | no — upgrade; see the CHANGELOG for what changed |
+| 0.14.x | yes |
+| < 0.14 | no — upgrade; see the CHANGELOG for what changed |
 
 ## What is in scope
 
@@ -76,7 +76,7 @@ covers them in full — see *What it does not protect* — but in short:
   `SIGKILL` cannot be caught: the file survives that, and page cache holds it
   regardless.
 - **Values under five characters are not masked at all.** `redact.ts` skips
-  them as noise; `hush add` and `hush adopt` now say so when they store one.
+  them as noise; `hush add` and `hush import` say so when they store one.
 - `.env.schema` is read for rules only. The placeholder after `=` is ignored,
   and a validation failure prints the key, the rule and the length, never the
   value.
@@ -116,7 +116,9 @@ Each row names the tests that fail if the control is removed.
 | A value moved between slots | AAD binds each ciphertext to `env\|KEY` — a staging URL cannot be pasted into the prod slot | `test/hush.test.ts` ("AAD binds a ciphertext to its env and key"), `test/crypto-properties.test.ts` |
 | Sharing without a server | The data key is wrapped once per member (X25519 ECDH → HKDF → AES-GCM), so `git push` is the whole distribution mechanism | `test/scheme-conformance.test.ts`, `test/hush.test.ts` |
 | Offboarding | `hush team rm` mints a new data key and re-seals every value; the removed member's checkout decrypts nothing new | `test/hush.test.ts` ("removing a member revokes them and re-seals every value") |
-| A vault replaced by someone who is not a member | hush/v3: an admin signs the header (members, roles, key commitments); every member checks the signature against admins it already trusts, and that the key it unwrapped matches. Every machine also pins what it has accepted, so an unsigned or downgraded copy is refused | `test/trust.test.ts`, `test/signed.test.ts` |
+| A vault replaced by someone who is not a member | hush/v3 and hush/v4: an admin signs the header (members, roles, key commitments, and in hush/v4 `onlyIn`/`project` folder restrictions); every member checks the signature against admins it already trusts, and that the key it unwrapped matches. Every machine also pins what it has accepted, so an unsigned or downgraded copy (v4→v3 or v3→v2) is refused | `test/trust.test.ts`, `test/signed.test.ts`, `test/pq-conformance.test.ts` |
+| Harvest-now, decrypt-later (post-quantum) | hush/v4 wraps data keys with IETF X-Wing hybrid KEM (`ML-KEM-768` + `X25519`) in pure zero-dep TypeScript verified against OpenSSL 3.6 native ML-KEM-768 | `test/pq-conformance.test.ts` |
+| Remote & headless biometric approval | Zero-app WebAuthn/Passkey PWA (`/approve`) verifies hardware P-256 ES256 signatures with `UP=1` and `UV=1` (Face ID / Android Fingerprint / Touch ID) bound to exact action, code, decision, and single-use nonce | `test/webauthn.test.ts` |
 | Some people seeing only some sets | A set can have a key of its own, wrapped only for full members and the scoped members given it; `hush ci create` makes CI identities that are scoped by construction | `test/signed.test.ts` ("a scoped member reads dev, not prod…") |
 | Secrets reaching a model | The MCP server has no tool that returns a value. `hush_run` injects and streams back redacted output | `test/mcp.test.ts` ("never returns a secret value, only its effects"), `test/fuzz-surfaces.test.ts` |
 | A credential reaching an API without reaching the caller | `hush_request` substitutes inside hush's own process; nothing is substituted into the URL, and a redirect to another host is refused rather than followed | `test/request.test.ts` ("a redirect to another host is refused…") |

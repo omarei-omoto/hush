@@ -16,6 +16,7 @@
  *   dialog on their screen; an agent runs it and waits, and never answers it.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { platform } from "node:os";
 import { basename, join } from "node:path";
 import { loadIdentity, hushHome } from "./identity.ts";
 import { globalVaultExists, librarySets, usedSets } from "./library.ts";
@@ -228,7 +229,13 @@ export function setupState(cwd: string, env: NodeJS.ProcessEnv = process.env): S
         command: commandOf(argv),
         argv,
         options: checkId === "approval"
-          ? [{ label: "a click dialog for each use (recommended)", argv }, { label: "Touch ID for each use", argv: [...argv, ["secure", "--biometry"]] }]
+          ? [
+              { label: "a click dialog for each use (recommended)", argv },
+              {
+                label: `${platform() === "win32" ? "Windows Hello" : platform() === "darwin" ? "Touch ID" : "biometric / phone passkey"} for each use`,
+                argv: [...argv, ["secure", "--biometry"]],
+              },
+            ]
           : [{ label: c.why ?? "imports the file into the vault, then deletes it; asks first" }],
       });
     }

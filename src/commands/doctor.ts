@@ -19,7 +19,8 @@ import { VERSION } from "../version.ts";
 import { assess } from "../posture.ts";
 import { inspect, pendingChanges, hasProblems } from "../integrity.ts";
 import { biometryStatus } from "../biometry.ts";
-import { ageAvailable, ageIdentityPath, identityPlugin } from "../age.ts";
+import { ageAvailable, ageIdentityPath, identityPlugin, isAgePqRecipient } from "../age.ts";
+import { isPqRecipient } from "../crypto.ts";
 import { type Args, bool } from "../cli/args.ts";
 import { driverInstalled } from "./merge.ts";
 import { agentCredentialCount } from "./scan-agents.ts";
@@ -81,8 +82,17 @@ export function doctorReport(cwd: string = process.cwd()): DoctorReport {
     }
     check("recipient", vault.canRead(id), "you are a recipient", vault.canRead(id) ? `as "${vault.memberName(id)}"` : "ask an admin to `hush team add` you");
     check("members", true, "members", String(vault.members().length));
+    const pqCount = vault.members().filter((m) => m.type === "pq" || isPqRecipient(m.pk) || isAgePqRecipient(m.pk)).length;
+    check(
+      "post-quantum",
+      true,
+      "post-quantum",
+      pqCount > 0
+        ? `${vault.data.scheme} — ${pqCount}/${vault.members().length} member(s) use hybrid post-quantum keys (X-Wing / age PQ)`
+        : `${vault.data.scheme} — classical X25519 (upgrade: hush secure --pq)`,
+    );
     if (vault.canRead(id)) {
-      const pending = pendingChanges(vault.trustView(vault.dekForReview(id)));
+      const pending = pendingChanges(vault.reviewView(id));
       const bad = hasProblems(pending);
       check(
         "vault-accepted",
@@ -227,7 +237,7 @@ export function doctorReport(cwd: string = process.cwd()): DoctorReport {
   }
 
   // Loose .env files are the thing hush exists to remove.
-  const stray = [".env", ".env.local", ".env.production"].filter((f) => existsSync(join(root, f)));
+  const stray = [".env", ".env.local", ".env.production", ".env.development", ".env.dev"].filter((f) => existsSync(join(root, f)));
   check("plaintext-env", stray.length === 0, "no plaintext .env in repo", stray.length ? `found ${stray.join(", ")}` : "");
 
   // Freshness, and where this machine sits on the ladder.
@@ -241,6 +251,8 @@ export function doctorReport(cwd: string = process.cwd()): DoctorReport {
 
 export async function cmdDoctor(a: Args): Promise<void> {
   const report = doctorReport();
+  const failed = report.checks.some((c) => !c.ok);
+  if (bool(a, "strict") && failed) process.exitCode = 1;
   if (bool(a, "json")) return out(JSON.stringify(report, null, 2));
 
   info(bold(`hush ${report.version}`));

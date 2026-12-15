@@ -14,19 +14,46 @@
  * What hush hands age is only the 32-byte data key, never a secret value.
  */
 import { execFileSync, execFileSync as run } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve as resolvePath, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { onPath, isExecutableFile } from "./which.ts";
+
+/** Strip dynamic-loader variables before invoking external `age` / `age-plugin-*`. */
+function safeAgeEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (k.startsWith("DYLD_") || k.startsWith("LD_") || k.startsWith("COR_") || k.startsWith("COMPLUS_")) delete env[k];
+  }
+  return env;
+}
+
+/** Refuse an explicit HUSH_AGE_BIN that points inside the current git repository. */
+function isInsideCurrentRepo(binPath: string): boolean {
+  try {
+    let dir = realpathSync(process.cwd());
+    for (;;) {
+      if (existsSync(join(dir, ".git"))) break;
+      const up = dirname(dir);
+      if (up === dir) return false;
+      dir = up;
+    }
+    const target = realpathSync(resolvePath(binPath));
+    return target === dir || target.startsWith(dir + sep);
+  } catch {
+    return false;
+  }
+}
 
 /** Duplicated from identity.ts on purpose: importing it would make a cycle. */
 const hushHome = (): string => process.env.HUSH_HOME || join(homedir(), ".hush");
 
-/** An age recipient: `age1…` for native keys, `age1<plugin>1…` for hardware. */
+/** An age recipient: `age1…` for native keys, `age1pq1…` for hybrid PQ, `age1<plugin>1…` for hardware. */
 export const AGE_RECIPIENT_RE = /^age1[0-9a-z]{8,}$/;
 
 export const isAgeRecipient = (s: string): boolean => AGE_RECIPIENT_RE.test(s.trim());
+export const isAgePqRecipient = (s: string): boolean => /^age1pq1[0-9a-z]{32,}$/.test(s.trim());
 
 /** Stable id for an age recipient, so it can key the same maps as an X25519 one. */
 export const ageFingerprint = (recipient: string): string =>
@@ -52,7 +79,7 @@ export function ageBinary(): string | null {
   // existing is satisfied by a directory, and then every age call fails with
   // EACCES instead of saying the pinned path is not a program.
   const explicit = process.env.HUSH_AGE_BIN;
-  if (explicit && isExecutableFile(explicit)) return (cachedBin = explicit);
+  if (explicit && isExecutableFile(explicit) && !isInsideCurrentRepo(explicit)) return (cachedBin = explicit);
 
   if (Date.now() < missingUntil) return null;
 
@@ -127,11 +154,12 @@ export function recipientsForIdentity(path: string): string[] {
   const bin = ageBinary();
   if (!bin) throw new Error("`age` is not installed.");
 
-  const keygen = bin.replace(/age$/, "age-keygen");
+  const keygen = bin.replace(/age(\.exe)?$/i, "age-keygen$1");
   try {
     const found = recipientsIn(
       run(existsSync(keygen) ? keygen : bin, ["-y", path], {
         encoding: "utf8",
+        env: safeAgeEnv(),
         stdio: ["ignore", "pipe", "pipe"],
       }),
     );
@@ -147,6 +175,7 @@ export function recipientsForIdentity(path: string): string[] {
       return recipientsIn(
         run(`age-plugin-${plugin}`, ["--identity", path], {
           encoding: "utf8",
+          env: safeAgeEnv(),
           stdio: ["ignore", "pipe", "ignore"],
         }),
       );
@@ -178,6 +207,7 @@ export function wrapDekWithAge(dek: Buffer, recipient: string): string {
     return execFileSync(bin, ["-a", "-r", recipient.trim()], {
       input: dek,
       encoding: "utf8",
+      env: safeAgeEnv(),
       stdio: ["pipe", "pipe", "pipe"],
       maxBuffer: 1 << 20,
     }).trim();
@@ -200,6 +230,7 @@ export function unwrapDekWithAge(armored: string, identityPath: string): Buffer 
   try {
     const out = execFileSync(bin, ["-d", "-i", identityPath], {
       input: armored,
+      env: safeAgeEnv(),
       stdio: ["pipe", "pipe", "pipe"],
       maxBuffer: 1 << 20,
       // Hardware plugins prompt the human; give them room to touch the key.

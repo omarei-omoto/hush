@@ -100,8 +100,9 @@ export function runWithSecrets(
       windowsHide: true,
       ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       // stdout/stderr are always piped so the redactor can see them; only the
-      // destination differs between capture and stream mode.
-      stdio: [opts.stdinText === undefined ? "inherit" : "pipe", "pipe", "pipe"],
+      // destination differs between capture and stream mode. When capturing
+      // (MCP hush_run), never share hush's JSON-RPC stdin with the child.
+      stdio: [opts.stdinText !== undefined ? "pipe" : opts.capture ? "ignore" : "inherit", "pipe", "pipe"],
     });
     if (opts.stdinText !== undefined) {
       // A command that exits without reading it all closes the pipe: its own

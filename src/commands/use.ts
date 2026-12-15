@@ -4,7 +4,7 @@
 import { parseKeyLink, parseGroupLink, usedSets, librarySets, loadLinks, saveLinks, writeProjectDotfiles, LIBRARY_DEFAULT, confirmLinks, confirmedLinks, placeOf, libraryGroups, openGlobal, groupSlug, GROUP_PREFIX } from "../library.ts";
 import { consent } from "../cli/consent.ts";
 import { type Args, bool, list } from "../cli/args.ts";
-import { ctxLoose, dieNotSetUp, interactiveSetup, isSetUp, runSetupDialogue } from "../cli/context.ts";
+import { ctxLoose, dieNotSetUp, interactiveSetup, isSetUp, policyFor, runSetupDialogue } from "../cli/context.ts";
 import { convertLegacyPin } from "../cli/sets.ts";
 import { bold, cyan, die, dim, green, info } from "../cli/output.ts";
 
@@ -100,6 +100,22 @@ export async function cmdUse(a: Args): Promise<void> {
   if (unknown.length) {
     const known = [...new Set([...(loose.vault ? loose.vault.envNames() : []), ...library.map((s) => s.name)])];
     die(`No set called "${unknown[0]}".`, `you have: ${known.length ? known.join(", ") : "none yet"}`);
+  }
+
+  // When approvals are enabled and stdin is not a terminal (e.g. an agent
+  // shelling out to `hush use <library-set>`), require human consent before
+  // confirming personal library sets for this project.
+  const libraryNames = names.filter((n) => !loose.vault?.hasSet(n));
+  const policy = policyFor(loose.hushDir);
+  if (libraryNames.length && policy?.requireApproval.length && !process.stdin.isTTY) {
+    const ok = await consent(
+      `Let this project use your library set${libraryNames.length > 1 ? "s" : ""} ${libraryNames.join(", ")}?`,
+      {
+        hushDir: loose.hushDir,
+        detail: [`Project:  ${placeOf(loose.hushDir)}`, "Remembered for this project, on this machine only."],
+      },
+    );
+    if (!ok) die("Nothing was changed.");
   }
 
   // A folder with no `.hush` at all yet gets one here — this is one of the

@@ -3,7 +3,7 @@
  * one value, moving it, describing a set. Built on VaultCore (keys and the
  * file); `Vault` (vault.ts) adds how a vault is made and who can read it.
  */
-import { sealValue, openValue, ValidationError, type Opener } from "./crypto.ts";
+import { SCHEME_V4, sealValue, openValue, ValidationError, type Opener } from "./crypto.ts";
 import { assertScopeName, assertKeyName, assertValueSize, assertOnlyInPattern, trimNote, safeText, type SecretEntry, type EnvMeta } from "./vault-files.ts";
 import { VaultCore } from "./vault-core.ts";
 
@@ -171,14 +171,16 @@ export abstract class VaultValues extends VaultCore {
 
   /** A set by this name exists, whether or not it holds anything yet. */
   hasSet(name: string): boolean {
-    return Boolean(this.data.envs[name]);
+    return Object.hasOwn(this.data.envs, name);
   }
 
   /**
-   * Describe an environment. Metadata only — no data key needed, so this never
-   * prompts a hardware identity.
+   * Describe an environment. Metadata only — no data key needed on v1–v3, so
+   * this never prompts a hardware identity. On hush/v4, changing signed folder
+   * restrictions (`onlyIn` / `project`) marks the change structural so the
+   * header is re-signed by an admin.
    */
-  describeEnv(env: string, meta: Partial<EnvMeta>): void {
+  describeEnv(env: string, meta: Partial<EnvMeta>, id?: Opener): void {
     assertScopeName(env);
     if (!this.data.envs[env]) throw new ValidationError(`No environment "${env}".`);
     this.data.meta ??= {};
@@ -204,6 +206,10 @@ export abstract class VaultValues extends VaultCore {
     }
     next.createdAt ??= new Date().toISOString();
     this.data.meta[env] = next;
+    if (this.data.scheme === SCHEME_V4 && (meta.onlyIn !== undefined || meta.project !== undefined)) {
+      this.structural = true;
+      if (id) this.opener = id;
+    }
     this.journal.push({ op: "describe", env, meta: next });
   }
 
@@ -253,7 +259,9 @@ export abstract class VaultValues extends VaultCore {
    * about a vault that was upgraded value by value.
    */
   protected aadGen(entry: SecretEntry): number | undefined {
-    return entry.v === 2 ? entry.gen : undefined;
+    if (entry.v === undefined) return undefined;
+    if (entry.v === 2) return entry.gen;
+    throw new ValidationError(`Unsupported value AAD version: ${entry.v}`);
   }
 
   protected sealEntry(key: Buffer, env: string, name: string, value: string, prev?: Partial<SecretEntry>): SecretEntry {

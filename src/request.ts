@@ -299,12 +299,12 @@ export function prepare(input: RequestInput): Prepared {
   const method = deriveMethod(input.method, body !== undefined);
 
   // Compression would hide a reflected secret from the redactor, which can
-  // only scan what it can read. Ask for identity unless the caller overrode it.
-  if (!headers.some(([n]) => n.toLowerCase() === "accept-encoding")) {
-    headers.push(["accept-encoding", "identity"]);
-  }
+  // only scan what it can read. Always enforce identity, stripping any caller
+  // override so an agent cannot ask for gzip/br to slip plaintext past masking.
+  const cleanHeaders = headers.filter(([n]) => n.toLowerCase() !== "accept-encoding");
+  cleanHeaders.push(["accept-encoding", "identity"]);
 
-  return { url, method, headers, body, used };
+  return { url, method, headers: cleanHeaders, body, used };
 }
 
 /**

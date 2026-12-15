@@ -74,7 +74,7 @@ export async function cmdCi(a: Args): Promise<void> {
     }
     err("");
     err(`  Store it as ${bold("HUSH_IDENTITY")} in your CI, commit the vault, then:`);
-    err(dim("    - uses: omarei-omoto/hush@v1"));
+    err(dim("    - uses: omarei-omoto/hush@v0.14.0"));
     err(dim("      with: { identity: ${{ secrets.HUSH_IDENTITY }} }"));
     err(dim("    - run: hush run -- npm test"));
     return;

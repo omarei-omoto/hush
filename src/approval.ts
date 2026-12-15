@@ -28,6 +28,7 @@ import { platform } from "node:os";
 import { authenticate, biometryStatus, type BiometryMode, type BiometryResult } from "./biometry.ts";
 import { detectBackend, ttlLabel } from "./dialogs.ts";
 import { approversFor, pairedApprovers, relayApprove } from "./relay.ts";
+import { requestWebAuthnApproval, webAuthnApprovalAvailable, webAuthnHasDedicatedApprover } from "./approvals-web.ts";
 
 export type Decision = "once" | "session" | "deny" | "timeout";
 
@@ -71,6 +72,13 @@ export interface ApprovalRequest {
    */
   noRelay?: boolean;
   /**
+   * Do not read or populate this process's grant cache: used by the relay
+   * approver listener so it always prompts the human and returns a real
+   * `via: "biometry" | "dialog"` instead of a cached hit that lacks a
+   * fresh biometric proof.
+   */
+  noCache?: boolean;
+  /**
    * The tailnet login a broker request came from. When a device is paired
    * for that person, the request goes there, and not to this machine's
    * screen: the person whose agent asked is the one who should answer.
@@ -109,7 +117,7 @@ const currentBackend = (deps: Pick<ApprovalDeps, "platform" | "resolveDialogProg
  * action is refused, so a caller about to turn approvals on should say so.
  */
 export function approvalPromptAvailable(): boolean {
-  return Boolean(currentBackend()) || biometryStatus().available || pairedApprovers().length > 0;
+  return Boolean(currentBackend()) || biometryStatus().available || webAuthnApprovalAvailable() || pairedApprovers().length > 0;
 }
 
 /**
@@ -224,11 +232,14 @@ export async function requestApproval(
   // One place a grant can live: this process's map. Nothing is read from the
   // project, so there is nothing there for an agent to write — see the comment
   // above `granted` for why "run" was not exempted from that.
+  // One-shot requests (sessionGrant: false) never consume a cached window.
   const key = grantKey(hushDir, req.scope);
-  const until = granted.get(key);
-  if (until && until > Date.now()) {
-    granted.set(key, until);
-    return { decision: "session", code, cached: true, via: "cache" };
+  if (req.sessionGrant !== false && !req.noCache) {
+    const until = granted.get(key);
+    if (until && until > Date.now()) {
+      granted.set(key, until);
+      return { decision: "session", code, cached: true, via: "cache" };
+    }
   }
 
   const timeoutMs = req.timeoutMs ?? 120_000;
@@ -243,15 +254,20 @@ export async function requestApproval(
   const promptSwitchedOff = process.env.HUSH_NO_DIALOG === "1";
   const biometrySwitchedOff = process.env.HUSH_BIOMETRY === "off";
 
-  // A broker request from someone with their own paired device: ask them there.
+  // A broker request from someone with their own paired phone/Mac passkey or relay device: ask them there.
+  if (req.approverFor && !req.noRelay && !biometrySwitchedOff && webAuthnHasDedicatedApprover(req.approverFor)) {
+    return viaWebAuthn(hushDir, req, code, timeoutMs);
+  }
   if (req.approverFor && !req.noRelay && approversFor(req.approverFor).some((p) => p.for?.includes(req.approverFor!))) {
     return viaRelay(hushDir, req, code, timeoutMs, mode === "required");
   }
 
   if (mode !== "off") {
-    // The reason string is the only thing the system sheet shows, so it has to
-    // name the real action rather than say "authenticate".
-    const reason = [req.summary, (req.detail ?? [])[0]].filter(Boolean).join(" — ");
+    // The reason string is the only thing the system sheet shows, so include
+    // key context lines (who asked, what gets sent/injected) rather than only detail[0].
+    const important = (req.detail ?? []).filter((l) => /^(From:|To:|Injects:|Sends:|Using sets:)/.test(l));
+    const ctx = important.length ? important.slice(0, 3) : (req.detail ?? []).slice(0, 2);
+    const reason = promptLine([req.summary, ...ctx].filter(Boolean).join(" — "), 240);
     const bio = await deps.authenticate(reason, Math.min(timeoutMs, 60_000));
 
     if (bio === "ok") {
@@ -261,11 +277,14 @@ export async function requestApproval(
       // one fingerprint approved every repeat for as long as approvals last.
       if (req.sessionGrant === false) return { decision: "once", code, cached: false, via: "biometry" };
       const expiresAt = Date.now() + req.ttlSeconds * 1000;
-      granted.set(key, expiresAt);
+      if (!req.noCache) granted.set(key, expiresAt);
       return { decision: "session", code, cached: false, via: "biometry" };
     }
     if (bio === "denied") {
       return { decision: "deny", code, cached: false, via: "biometry" };
+    }
+    if (!biometrySwitchedOff && webAuthnApprovalAvailable(req.approverFor)) {
+      return viaWebAuthn(hushDir, req, code, timeoutMs);
     }
     if (mode === "required") {
       // No fingerprint here; a paired approver's fingerprint will do.
@@ -282,6 +301,9 @@ export async function requestApproval(
   }
 
   const backend = currentBackend(deps);
+  if (!backend && !promptSwitchedOff && webAuthnApprovalAvailable(req.approverFor)) {
+    return viaWebAuthn(hushDir, req, code, timeoutMs);
+  }
   if (!backend && !req.noRelay && !promptSwitchedOff && approversFor(req.approverFor).length) {
     return viaRelay(hushDir, req, code, timeoutMs, false);
   }
@@ -315,11 +337,46 @@ export async function requestApproval(
     timeoutMs,
   );
 
-  if (decision === "session") {
+  if (decision === "session" && !req.noCache) {
     const expiresAt = Date.now() + req.ttlSeconds * 1000;
     granted.set(key, expiresAt);
   }
   return { decision, code, cached: false, via: "dialog" };
+}
+
+/**
+ * The approval, answered on a paired phone or other Mac via WebAuthn passkey
+ * (Face ID / Android Fingerprint / Touch ID, with UV=1 cryptographically checked).
+ */
+async function viaWebAuthn(
+  hushDir: string,
+  req: ApprovalRequest,
+  code: string,
+  timeoutMs: number,
+): Promise<ApprovalResult> {
+  const sessionGrant = req.sessionGrant !== false;
+  const outcome = await requestWebAuthnApproval(
+    {
+      action: req.action,
+      summary: req.summary,
+      detail: req.detail ?? [],
+      code,
+      ttlSeconds: sessionGrant ? req.ttlSeconds : null,
+      ...(req.approverFor ? { approverFor: req.approverFor } : {}),
+    },
+    timeoutMs,
+  );
+  if (!outcome) return { decision: "deny", code, cached: false, via: "none", note: "no paired phone/WebAuthn approver" };
+  if (outcome.decision === "session" && !req.noCache) {
+    granted.set(grantKey(hushDir, req.scope), Date.now() + req.ttlSeconds * 1000);
+  }
+  return {
+    decision: outcome.decision,
+    code,
+    cached: false,
+    via: outcome.via,
+    ...(outcome.note ? { note: outcome.note } : {}),
+  };
 }
 
 /**
@@ -378,7 +435,9 @@ export async function promptForSecretNatively(
 ): Promise<SecretEntryResult> {
   const backend = currentBackend(deps);
   if (!backend) return { value: null, cancelled: false };
-  return backend.enterSecret({ title: "hush — add a secret", lines: context, label }, timeoutMs);
+  const clean = context.map((l) => promptLine(l));
+  const lines = clean.length > MAX_DETAIL_LINES ? [...clean.slice(0, MAX_DETAIL_LINES - 1), `… and ${clean.length - MAX_DETAIL_LINES + 1} more`] : clean;
+  return backend.enterSecret({ title: "hush — add a secret", lines, label: promptLine(label, 120) }, timeoutMs);
 }
 
 export const nativeDialogsAvailable = (): boolean => currentBackend() !== null;

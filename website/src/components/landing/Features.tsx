@@ -54,10 +54,10 @@ export function Features() {
         <BlurFade inView className="md:col-span-2">
           <Card>
             <div className="grid h-full md:grid-cols-[1fr_1.1fr]">
-              <Text title="The vault is a file in your repo">
-                Each value is sealed on its own, with <a className="underline decoration-border-strong underline-offset-4 hover:text-foreground" href="https://age-encryption.org">age</a>'s construction
-                rebuilt on <Code>node:crypto</Code>. Key names stay readable, so a diff shows which key changed — never what to. The header is signed, and only an
-                admin's signature changes who can read it.
+              <Text title="The vault is a file in your repo — now post-quantum">
+                Each value is sealed on its own on <Code>node:crypto</Code>. Upgrade any vault with <Code>hush secure --pq</Code> to{" "}
+                <Code>hush/v4</Code> hybrid X-Wing (<Code>ML-KEM-768 + X25519</Code>) — pure zero-dependency TypeScript cross-checked against OpenSSL 3.6.
+                Admins sign membership and folder rules, and downgrades are refused.
               </Text>
               <VaultFile />
             </div>
@@ -67,7 +67,7 @@ export function Features() {
         <BlurFade inView delay={0.08}>
           <Card>
             <Text title="Asked first, with your finger">
-              Anything that uses a key asks on your own screen — a native dialog, or Touch ID on a Mac. Text in a chat can't click it.
+              Anything that uses a key asks you first — Touch ID on a Mac, Windows Hello, or a zero-app WebAuthn passkey on your iPhone or Android phone. Text in a chat can't fake a biometric signature.
             </Text>
             <TouchId />
           </Card>
@@ -97,6 +97,30 @@ export function Features() {
               No server to run, no account to make, nothing in <Code>node_modules</Code>: one binary, or one npm package.
             </Text>
             <Stats />
+          </Card>
+        </BlurFade>
+
+        <BlurFade inView className="md:col-span-2">
+          <Card>
+            <div className="grid h-full md:grid-cols-[1fr_1.1fr]">
+              <Text title="Approve from your phone — no app to install">
+                Run <Code>hush approvals pair --phone</Code> and scan the QR code on an iPhone, Android phone, or another Mac over Tailscale. Every approval
+                is cryptographically signed by your device's hardware passkey (<Code>ES256 · UV=1</Code>) and bound to the exact command and code.{" "}
+                <a href="/tailnet/" className="font-medium text-foreground underline decoration-border-strong underline-offset-4 hover:decoration-foreground">
+                  Tailnet broker
+                </a>
+              </Text>
+              <PhonePasskey />
+            </div>
+          </Card>
+        </BlurFade>
+
+        <BlurFade inView delay={0.08}>
+          <Card>
+            <Text title="Built for real git workflows">
+              Schema generation, readable vault diffs, pre-commit leak guards, guided key rotation, and tab completions for five shells.
+            </Text>
+            <WorkflowTools />
           </Card>
         </BlurFade>
 
@@ -140,9 +164,10 @@ function VaultFile() {
       <div className="flex items-center gap-2 border-b border-border px-4 py-2 text-[11.5px] text-muted-foreground">
         <span className="size-2 rounded-full bg-ok" />
         .hush/vault.json
-        <span className="ml-auto rounded bg-ok-soft px-1.5 text-ok">committed</span>
+        <span className="ml-auto rounded bg-ok-soft px-1.5 text-ok">hush/v4 · X-Wing</span>
       </div>
       <pre className="overflow-hidden px-4 py-3 text-ink-2" aria-label="An excerpt of a vault file: each key's name, and its value as ciphertext">
+        <span className="block text-muted-foreground">{'"scheme": "hush/v4",'}</span>
         <span className="text-muted-foreground">{'"envs": { "dev": {'}</span>
         {keys.map((k, i) => (
           <span key={k} className="block">
@@ -180,7 +205,57 @@ function TouchId() {
         </svg>
       </div>
       <p className="mt-4 text-[13px] font-semibold">hush wants to run npm test</p>
-      <p className="mt-1 text-[12px] leading-snug text-muted-foreground">for Claude Code, in acme-api, with 9 keys. Touch ID to allow.</p>
+      <p className="mt-1 text-[12px] leading-snug text-muted-foreground">code 4821 · Touch ID, Windows Hello, or phone passkey.</p>
+    </div>
+  );
+}
+
+/** Remote passkey approval over Tailscale: zero mobile app, hardware UV=1 signature. */
+function PhonePasskey() {
+  return (
+    <div className="relative m-4 mt-0 self-center rounded-2xl border border-border bg-sunken/60 p-4 font-mono text-[12px] md:m-5 md:ml-0">
+      <div className="flex items-center justify-between border-b border-border pb-2.5 text-[11.5px] text-muted-foreground">
+        <span className="flex items-center gap-2">
+          <span className="size-2 rounded-full bg-ok" />
+          https://mac-mini.ts.net/approve
+        </span>
+        <span className="rounded bg-ok-soft px-1.5 py-0.5 text-[11px] text-ok">UV=1 · ES256</span>
+      </div>
+      <div className="mt-3 space-y-2">
+        <div className="flex items-baseline justify-between">
+          <span className="text-[11px] text-muted-foreground uppercase">code</span>
+          <span className="font-display text-lg font-bold tracking-[0.14em] text-ok">4821</span>
+        </div>
+        <div className="rounded-xl border border-border bg-card/80 p-2.5 text-[11.5px] leading-relaxed text-ink-2">
+          <div className="font-semibold text-foreground">Lease to build-box: wrangler deploy</div>
+          <div className="mt-0.5 text-muted-foreground">Using sets: prod · Sends: CLOUDFLARE_API_TOKEN</div>
+        </div>
+        <div className="grid grid-cols-2 gap-2 pt-1 text-center font-sans text-[12px] font-semibold">
+          <span className="rounded-lg border border-border py-1.5 text-muted-foreground">Deny</span>
+          <span className="rounded-lg bg-ok-soft py-1.5 text-ok">Approve · Face ID</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Developer-experience utilities built into the single binary. */
+function WorkflowTools() {
+  const items: [string, string][] = [
+    ["hush schema init", "infer .env.schema, never values"],
+    ["hush diff-driver --install", "readable git vault diffs"],
+    ["hush git-hook --install", "block staged plaintext .env"],
+    ["hush rotate-secret KEY", "rotate & re-push to hosts"],
+    ["hush completion zsh", "zsh, bash, fish, pwsh, nu"],
+  ];
+  return (
+    <div className="mt-auto space-y-1.5 px-6 pb-6 sm:px-7 sm:pb-7">
+      {items.map(([cmd, note]) => (
+        <div key={cmd} className="flex items-baseline justify-between gap-2 rounded-xl border border-border bg-sunken/60 px-3 py-2">
+          <code className="truncate font-mono text-[11.5px] text-foreground">{cmd}</code>
+          <span className="shrink-0 text-[11.5px] text-muted-foreground">{note}</span>
+        </div>
+      ))}
     </div>
   );
 }

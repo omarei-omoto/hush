@@ -3,7 +3,7 @@
  * last worked on, and which credentials its code reads. Names and file
  * metadata only — no value, and nothing from a .env, is ever read.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { looksLikeSecret, scanTree } from "./scan.ts";
 
@@ -37,11 +37,27 @@ export function isCodebase(dir: string): boolean {
 }
 
 const readText = (path: string, max = 256 * 1024): string => {
+  let fd: number;
   try {
-    if (statSync(path).size > max) return "";
-    return readFileSync(path, "utf8");
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   } catch {
     return "";
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > max) return "";
+    const buf = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < st.size) {
+      const n = readSync(fd, buf, off, st.size - off, off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return buf.subarray(0, off).toString("utf8");
+  } catch {
+    return "";
+  } finally {
+    closeSync(fd);
   }
 };
 

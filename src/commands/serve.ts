@@ -7,8 +7,10 @@ import { existsSync } from "node:fs";
 import { type Args, bool, list, str } from "../cli/args.ts";
 import { bold, cyan, die, dim, info, warn, yellow } from "../cli/output.ts";
 import { brokerPolicy, createBroker, HUSH_CAP } from "../broker.ts";
-import { cachedWhois, tailnetAddresses, tailnetCert, tailnetIPv4, tailnetName, whois } from "../tailscale.ts";
+import { cachedWhois, tailnetAddresses, tailnetCert, tailnetCertAsync, tailnetIPv4, tailnetName, whois } from "../tailscale.ts";
 import { approvalPromptAvailable } from "../approval.ts";
+import { setActiveWebAuthnHub, WebAuthnHub } from "../approvals-web.ts";
+import { loadWebAuthnDevices } from "../webauthn.ts";
 import { pairedApprovers } from "../relay.ts";
 import { hushHome } from "../identity.ts";
 import { join } from "node:path";
@@ -65,14 +67,6 @@ export async function cmdServe(a: Args): Promise<void> {
 
   // A broker that asks before sending, on a machine that cannot ask anyone,
   // refuses every request. Better to say so now than on the first call.
-  const approvers = pairedApprovers();
-  if (policy.requireApproval.includes("request") && !approvalPromptAvailable()) {
-    die(
-      "This machine cannot show an approval, and no device is paired to answer for it, so every request would be refused.",
-      "Pair your laptop first:  hush approvals pair --relay <url>   (on the laptop: hush relay serve prints the url, then hush approvals accept …)",
-    );
-  }
-
   const port = Number(str(a, "port") ?? 8788);
   if (!Number.isInteger(port) || port < 0 || port > 65535) die("--port is a port number");
 
@@ -91,19 +85,49 @@ export async function cmdServe(a: Args): Promise<void> {
     }
   }
 
+  // Mount the zero-app WebAuthn biometric approval PWA on `/approve` when TLS
+  // is up and either a phone/Mac passkey is already paired for this tailnet
+  // host or `--web-approvals` was explicitly requested.
+  const webAuthnDevices = dns ? loadWebAuthnDevices().filter((d) => d.rpId === dns) : [];
+  const enableWebAuthn = Boolean(tls && dns && (webAuthnDevices.length > 0 || bool(a, "web-approvals")));
+  let webAuthnHub: WebAuthnHub | undefined;
+  if (enableWebAuthn && dns) {
+    const notifyUrl = str(a, "notify-url");
+    webAuthnHub = new WebAuthnHub({
+      rpId: dns,
+      origin: `https://${dns}:${port}`,
+      ...(notifyUrl ? { notifyUrl } : {}),
+    });
+    setActiveWebAuthnHub(webAuthnHub);
+  }
+
+  const approvers = pairedApprovers();
+  if (policy.requireApproval.includes("request") && !approvalPromptAvailable()) {
+    webAuthnHub?.close();
+    setActiveWebAuthnHub(null);
+    die(
+      "This machine cannot show an approval, and no device is paired to answer for it, so every request would be refused.",
+      "Pair your phone (hush approvals pair --phone) or laptop (hush approvals pair --relay <url>).",
+    );
+  }
+
   const server = createBroker({
     base: { vault, hushDir, policy, identity, root: hushDir, defaultEnv: sets[0] },
     sets,
     allow,
     whois: cachedWhois(),
     selfAddresses: tailnetAddresses(),
+    ...(dns ? { selfNode: dns } : {}),
     ...(tls ? { tls } : {}),
+    ...(webAuthnHub ? { webAuthn: webAuthnHub } : {}),
   });
-  // Certificates last 90 days; `tailscale cert` renews near the end, so ask daily.
+  // Certificates last 90 days; `tailscale cert` renews near the end, so ask daily
+  // asynchronously so renewal never blocks the broker's event loop.
   if (tls && dns) {
     setInterval(() => {
-      const fresh = tailnetCert(dns, certDir);
-      if (!("error" in fresh)) (server as import("node:https").Server).setSecureContext(fresh);
+      void tailnetCertAsync(dns, certDir).then((fresh) => {
+        if (!("error" in fresh)) (server as import("node:https").Server).setSecureContext(fresh);
+      });
     }, 24 * 3600 * 1000).unref();
   }
   await new Promise<void>((resolve, reject) => {
@@ -139,9 +163,16 @@ export async function cmdServe(a: Args): Promise<void> {
     info(dim("  Plain http inside WireGuard: the tailnet encrypts it, and only tailnet peers can connect."));
     if (tlsProblem) info(dim(`  (no https: ${tlsProblem}. Some MCP clients want https: turn on HTTPS certificates under DNS in the Tailscale admin console.)`));
   }
+  if (webAuthnHub) {
+    info(dim(`  phone:   ${webAuthnHub.origin}/approve  (${webAuthnDevices.length} paired passkey${webAuthnDevices.length === 1 ? "" : "s"})`));
+  }
   info(dim("  Ctrl-C to stop."));
   await new Promise<void>((resolve) => {
-    const stop = () => server.close(() => resolve());
+    const stop = () => {
+      webAuthnHub?.close();
+      setActiveWebAuthnHub(null);
+      server.close(() => resolve());
+    };
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
   });

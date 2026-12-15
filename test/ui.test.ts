@@ -1869,8 +1869,13 @@ describe("ui server — the Agent section's endpoints", () => {
     const state = (await (await api("/api/state")).json()) as { policy: { requireApproval: string[] } };
     assert.deepEqual(state.policy.requireApproval.sort(), ["reveal", "run"], "/api/state does not reflect the write");
 
-    // Turn it back off so later tests (reveal in particular) stay unattended.
-    await api("/api/policy", { requireApproval: [] });
+    // Weakening active approvals over the API requires human approval (refused when unattended).
+    const weaken = await api("/api/policy", { requireApproval: [] });
+    assert.equal(weaken.status, 403, "a stolen UI token lowered active approvals without approval");
+
+    // Reset on disk for subsequent unattended tests in this file.
+    writePolicies(home, root, { requireApproval: [], biometry: "off" });
+    localApprovals(home, root, []);
   });
 
   test("/api/policy rejects a name outside run/add/reveal, and a non-array body", async () => {

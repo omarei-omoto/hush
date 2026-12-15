@@ -11,6 +11,8 @@ import { HOSTS, detectHosts, hostById, type Host } from "../hosts.ts";
 import { findCli, isStale, planPush, programLine, pushesFor, recordPush, runPush, sourceOf, type PushPlan, type PushRecord } from "../push.ts";
 import { type Args, bool, list, str } from "../cli/args.ts";
 import { ctxLoose, dieOnApproval, policyFor } from "../cli/context.ts";
+import { confirmLibraryLinks } from "../cli/sets.ts";
+import { checkScopes } from "../policy.ts";
 import { bold, cyan, die, dim, green, info, red, warn, yellow } from "../cli/output.ts";
 
 const USAGE = [
@@ -68,12 +70,17 @@ export async function cmdPush(a: Args): Promise<void> {
   const keys = a._;
   const again = bool(a, "again");
   const id = requireIdentity();
-  const composed = composeSets(loose.vault, id, loose.hushDir, list(a, "use"));
+  const compose = () => composeSets(loose.vault, id, loose.hushDir, list(a, "use"));
+  const composed = await confirmLibraryLinks(loose.hushDir, compose(), compose, true);
+  const policy = policyFor(loose.hushDir);
+  if (policy) checkScopes(policy, composed.layers);
   const library = openGlobal();
   const jobs: Job[] = [];
   const valueOf = (key: string): { value: string; source?: PushRecord["source"] } => {
+    if (policy?.denyKeys.includes(key)) die(`Policy forbids access to ${key}.`);
     const from = str(a, "from");
     if (from) {
+      if (policy) checkScopes(policy, [from]);
       const vault = loose.vault?.hasSet(from) ? loose.vault : library?.hasSet(from) ? library : null;
       if (!vault || !vault.has(from, key)) die(`No ${key} in a set called "${from}".`);
       const item = vault.list(from).find((i) => i.key === key)!;
@@ -90,6 +97,10 @@ export async function cmdPush(a: Args): Promise<void> {
     const recs = pushesFor(root).filter((r) => !keys.length || keys.includes(r.key));
     if (!recs.length) die("Nothing to send again: no key from this project was sent from this machine." + (keys.length ? ` (${keys.join(", ")})` : ""));
     for (const r of recs) {
+      if (policy?.denyKeys.includes(r.key)) {
+        warn(`skipping ${r.key}: policy forbids access to it`);
+        continue;
+      }
       const host = hostById(r.host);
       if (!host) {
         warn(`skipping ${r.key} → ${r.host}: this hush no longer knows that host`);
@@ -133,7 +144,6 @@ export async function cmdPush(a: Args): Promise<void> {
   }
 
   // One approval for everything this command sends: it names each place.
-  const policy = policyFor(loose.hushDir);
   if (policy?.requireApproval.includes("request")) {
     const one = jobs.length === 1 ? jobs[0] : null;
     const ap = await requestApproval(loose.hushDir, {

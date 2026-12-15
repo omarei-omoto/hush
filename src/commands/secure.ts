@@ -3,8 +3,9 @@
  */
 import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { Vault, resolveVaultPath } from "../vault.ts";
-import { hushHome } from "../identity.ts";
+import { Vault, resolveVaultPath, memberKeyString } from "../vault.ts";
+import { hushHome, createPqIdentity, loadIdentity, loadPqIdentity, requireIdentity } from "../identity.ts";
+import { pqFingerprint, SCHEME_V4 } from "../crypto.ts";
 import { loadPolicy } from "../mcp.ts";
 import { setLocalApprovals } from "../policy.ts";
 import { consent } from "../cli/consent.ts";
@@ -35,8 +36,38 @@ export async function cmdSecure(a: Args): Promise<void> {
   const vault = loc && existsSync(loc.vaultPath) ? Vault.open(loc.vaultPath) : null;
   const root = loc ? loc.hushDir.replace(/[/\\]\.hush$/, "") : null;
 
-  const explicit = ["biometry", "hardware", "approval", "keychain", "no-plaintext", "floor"]
+  const explicit = ["biometry", "hardware", "approval", "keychain", "no-plaintext", "floor", "pq"]
     .find((id) => bool(a, id)) ?? a._[0];
+
+  if (explicit === "pq") {
+    const pqState = loadPqIdentity() ?? createPqIdentity();
+    info(`${green("✓")} post-quantum X-Wing identity ready (ML-KEM-768 + X25519)  ${dim(`(${pqState.source})`)}`);
+    if (!vault) {
+      info(dim("  Run inside a project with a vault to upgrade it to hush/v4 post-quantum encryption."));
+      return;
+    }
+    const id = requireIdentity();
+    const fp = pqFingerprint(pqState.pq.pub);
+    const baseName = (process.env.USER || process.env.USERNAME || "me") + "-pq";
+    const alreadyMember = Boolean(vault.data.recipients[fp]);
+    const pqKey = memberKeyString({ pq: pqState.pq });
+    if (!alreadyMember) {
+      let name = baseName;
+      for (let n = 2; Object.values(vault.data.recipients).some((r) => r.name === name); n++) {
+        name = `${baseName}-${n}`;
+      }
+      vault.addRecipient(id, name, pqKey, "admin");
+    }
+    if (vault.data.scheme !== SCHEME_V4) {
+      vault.upgradeToV4(id);
+    }
+    // Rotate so every secret is sealed under a fresh DEK wrapped with X-Wing.
+    const count = vault.rotate(loadIdentity() ?? id);
+    vault.save();
+    info(`${green("✓")} vault "${vault.data.name}" upgraded to ${bold(SCHEME_V4)} (X-Wing ML-KEM-768 + X25519 + signed folder rules)`);
+    info(dim(`  re-sealed ${count} secret(s) under generation ${vault.data.dek.generation}`));
+    return;
+  }
 
   // Turning approvals off is this machine's choice for this project, kept in
   // ~/.hush — a repository's policy.json can add approvals, never remove them.

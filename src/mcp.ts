@@ -9,6 +9,8 @@
  * short enough to implement here rather than take an SDK for.
  */
 import { createInterface } from "node:readline";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { readPolicyFile, mergePolicies, projectKey } from "./policy.ts";
 import { hushHome } from "./identity.ts";
@@ -111,8 +113,9 @@ export const DEFAULT_POLICY: Policy = {
     "base64", "base64url", "xxd", "od", "strings", "openssl", "gzip", "tar",
     // send it somewhere
     "curl", "wget", "nc", "ncat", "socat", "ssh", "scp", "rsync", "ftp", "telnet",
-    // shells
+    // shells (POSIX and Windows)
     "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "xargs", "eval",
+    "cmd", "powershell", "pwsh", "cscript", "wscript", "mshta", "certutil",
     // interpreters: one-liners defeat output redaction entirely
     "node", "deno", "bun", "python", "python2", "python3", "ruby", "perl",
     "php", "irb", "osascript", "awk", "gawk", "tclsh", "lua",
@@ -144,12 +147,32 @@ export const DEFAULT_POLICY: Policy = {
  * the project can edit, and the whole point of a floor is that it cannot.
  * mergePolicies() in policy.ts has the actual per-field rules.
  */
+/**
+ * True when an invocation overrode HUSH_HOME while still relying on this
+ * user's real OS Keychain / hardware identity — in that case, the real
+ * `~/.hush/policy.json` remains an immovable outer floor so `HUSH_HOME=/tmp`
+ * cannot strip approvals off a Keychain-backed identity.
+ */
+export function hasUserRealFloor(): boolean {
+  if (process.env.HUSH_IDENTITY || process.env.HUSH_NO_KEYCHAIN === "1") return false;
+  const realHome = join(homedir(), ".hush");
+  if (resolve(hushHome()) === resolve(realHome)) return false;
+  return existsSync(join(realHome, "policy.json"));
+}
+
 export function loadPolicy(hushDir: string): Policy {
-  const floor = readPolicyFile(join(hushHome(), "policy.json"));
+  const home = hushHome();
+  const floor = readPolicyFile(join(home, "policy.json"));
   // ~/.hush itself (no project): its own policy file is the floor, read once.
-  const inProject = resolve(hushDir) !== resolve(hushHome());
+  const inProject = resolve(hushDir) !== resolve(home);
   const repo = inProject ? readPolicyFile(join(hushDir, "policy.json")) : {};
-  return mergePolicies(DEFAULT_POLICY, floor, repo, inProject ? projectKey(hushDir) : undefined);
+  const here = inProject ? projectKey(hushDir) : undefined;
+  let effective = mergePolicies(DEFAULT_POLICY, floor, repo, here);
+  if (hasUserRealFloor()) {
+    const realFloor = readPolicyFile(join(homedir(), ".hush", "policy.json"));
+    effective = mergePolicies(DEFAULT_POLICY, realFloor, effective, here);
+  }
+  return effective;
 }
 
 // --------------------------------------------------------------- JSON-RPC

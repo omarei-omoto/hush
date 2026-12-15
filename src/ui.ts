@@ -36,8 +36,8 @@ function tokenOk(given: unknown): boolean {
 
 /** Reject anything that isn't a loopback Host — stops DNS-rebinding attacks. */
 function hostIsLocal(req: IncomingMessage): boolean {
-  const host = (req.headers.host ?? "").split(":")[0];
-  return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+  const raw = (req.headers.host ?? "").trim();
+  return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(raw);
 }
 
 /** The context for a project the app was asked about, or null when it is not one hush knows. */

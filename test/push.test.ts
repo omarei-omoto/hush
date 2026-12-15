@@ -134,7 +134,7 @@ describe("hush push", { skip: !posix && "stand-in CLIs are POSIX scripts" }, () 
       fakeCli(bin, "glab", { help: "gitlab.help.txt", helpArgs: ["variable", "set", "--help"], log, value: "sk_live_cli", existsArgs: ["variable", "get", "STRIPE_SECRET_KEY"] });
       const r = p.run(["push", "STRIPE_SECRET_KEY", "--to", "gitlab"]);
       assert.equal(r.code, 0, r.out);
-      assert.deepEqual(calls(log)[0].argv, ["variable", "update", "STRIPE_SECRET_KEY"]);
+      assert.deepEqual(calls(log)[0].argv, ["variable", "update", "STRIPE_SECRET_KEY", "--masked"]);
       assert.equal(calls(log)[0].stdin, "sk_live_cli");
       assert.ok(!r.out.includes("THE_CURRENT_VALUE_IS"), "the probe's output was shown");
     } finally {

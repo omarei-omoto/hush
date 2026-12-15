@@ -5,7 +5,7 @@
 import { type IncomingMessage, type ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseEnvFile } from "./scan.ts";
@@ -59,6 +59,47 @@ function symlinkRefusal(path: string): string | null {
  */
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
+/**
+ * Open a regular file without following symlinks (O_NOFOLLOW where supported)
+ * and read at most `maxBytes` (or the tail of the file when `tail` is true).
+ * Returns null when absent, throws ValidationError on non-regular/oversized.
+ */
+function readRegularBounded(file: string, maxBytes: number, opts: { tail?: boolean; tooLargeMsg?: string } = {}): string | null {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(file, flags);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    if (code === "ELOOP" || code === "EMLINK") {
+      throw new ValidationError(`${file} is not a regular file — it is a link or a device`);
+    }
+    throw e;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new ValidationError(`${file} is not a regular file — it is a link or a device`);
+    }
+    if (!opts.tail && st.size > maxBytes) {
+      throw new ValidationError(opts.tooLargeMsg ?? `${file} exceeds the ${maxBytes}-byte limit`);
+    }
+    const len = opts.tail ? Math.min(st.size, maxBytes) : st.size;
+    const pos = opts.tail ? Math.max(0, st.size - len) : 0;
+    const buf = Buffer.alloc(len);
+    let off = 0;
+    while (off < len) {
+      const n = readSync(fd, buf, off, len - off, pos + off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return buf.subarray(0, off).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function readBody(req: IncomingMessage): Promise<any> {
   return new Promise((res, rej) => {
     let data = "";
@@ -71,6 +112,7 @@ function readBody(req: IncomingMessage): Promise<any> {
         rej(new Error("body too large"));
       }
     });
+    req.on("error", rej);
     req.on("end", () => {
       try {
         res(data ? parseJson(data) : {});
@@ -178,11 +220,9 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
   // regular file — a link could point anywhere — and no bigger than a drop.
   if (path === "/api/stage-file") {
     const file = join(ctx.root, ".env");
-    const st = lstatSync(file, { throwIfNoEntry: false });
-    if (!st) return json(res, 404, { error: "there is no .env in " + ctx.root });
-    if (!st.isFile()) return json(res, 400, { error: `${file} is not a regular file — it is a link or a device` });
-    if (st.size > 2_000_000) return json(res, 400, { error: "that file is too large to be a .env (2 MB limit)" });
-    body.text = readFileSync(file, "utf8");
+    const text = readRegularBounded(file, 2_000_000, { tooLargeMsg: "that file is too large to be a .env (2 MB limit)" });
+    if (text === null) return json(res, 404, { error: "there is no .env in " + ctx.root });
+    body.text = text;
     body.filename = ".env";
     path = "/api/stage";
   }
@@ -932,7 +972,9 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
           // Deliberately not cached with the run scope: revealing is its own act.
           scope: `reveal:${scope}:${key}`,
           ttlSeconds: 0,
+          timeoutMs: Math.max(1, policy.approvalTimeoutSeconds) * 1000,
           biometry: policy.biometry,
+          sessionGrant: false,
         });
         audit(ctx.hushDir, { actor: "ui", action: "approval", on: "reveal", scope, key, decision: ap.decision, via: ap.via });
         if (ap.decision === "deny" || ap.decision === "timeout") {
@@ -972,6 +1014,29 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
       const { sets, role } = body;
       if (sets !== undefined && (!Array.isArray(sets) || sets.some((x: unknown) => typeof x !== "string"))) {
         return json(res, 400, { error: "sets must be a list of set names" });
+      }
+      // Adding a recipient hands another key every secret in the vault (or those
+      // sets), so when approvals are on, require an explicit one-shot approval.
+      const teamPolicy = loadPolicy(ctx.hushDir);
+      if (teamPolicy.requireApproval.includes("add") || teamPolicy.requireApproval.includes("reveal")) {
+        const ap = await requestApproval(ctx.hushDir, {
+          action: "add",
+          summary: `Add teammate "${name}" to vault`,
+          detail: [
+            `Role:  ${role === "admin" ? "admin" : "member"}`,
+            `Sets:  ${Array.isArray(sets) && sets.length ? sets.join(", ") : "all sets"}`,
+            `Key:  ${pk.slice(0, 28)}…`,
+          ],
+          scope: `team:add:${name}:${pk.slice(0, 24)}`,
+          ttlSeconds: 0,
+          timeoutMs: Math.max(1, teamPolicy.approvalTimeoutSeconds) * 1000,
+          biometry: teamPolicy.biometry,
+          sessionGrant: false,
+        });
+        audit(ctx.hushDir, { actor: "ui", action: "approval", on: "team.add", name, decision: ap.decision, via: ap.via });
+        if (ap.decision === "deny" || ap.decision === "timeout") {
+          return json(res, 403, { error: ap.note ?? `Not approved (${ap.decision}).` });
+        }
       }
       v.addRecipient(id, name, pk, role === "admin" ? "admin" : "member", { sets: (sets as string[] | undefined) ?? [] });
       v.save();
@@ -1066,11 +1131,42 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
           return json(res, 400, { error: "approvalTtlSeconds must be a whole number of seconds, from 60 to 86400" });
         }
       }
+      // Weakening an active approval policy (turning an approval switch off, or
+      // lengthening the session window while approvals are on) must itself be
+      // approved by the human so a stolen UI token cannot quietly drop gates.
+      const currentPolicy = loadPolicy(ctx.hushDir);
+      const nextApprovals = [...new Set(requireApproval as string[])];
+      const removedApprovals = currentPolicy.requireApproval.filter((a) => !nextApprovals.includes(a));
+      const raisedTtl =
+        approvalTtlSeconds !== undefined &&
+        currentPolicy.requireApproval.length > 0 &&
+        approvalTtlSeconds > currentPolicy.approvalTtlSeconds;
+      if (removedApprovals.length || raisedTtl) {
+        const ap = await requestApproval(ctx.hushDir, {
+          action: "reveal",
+          summary: removedApprovals.length
+            ? `Turn off approval prompts for: ${removedApprovals.join(", ")}`
+            : `Extend approval window to ${Math.round(approvalTtlSeconds / 60)} min`,
+          detail: [
+            `Project:  ${ctx.root}`,
+            `Approvals after change:  ${nextApprovals.join(", ") || "(none)"}`,
+          ],
+          scope: `policy:weaken:${ctx.root}:${removedApprovals.join(",")}`,
+          ttlSeconds: 0,
+          timeoutMs: Math.max(1, currentPolicy.approvalTimeoutSeconds) * 1000,
+          biometry: currentPolicy.biometry,
+          sessionGrant: false,
+        });
+        audit(ctx.hushDir, { actor: "ui", action: "approval", on: "policy.update", decision: ap.decision, via: ap.via });
+        if (ap.decision === "deny" || ap.decision === "timeout") {
+          return json(res, 403, { error: ap.note ?? `Not approved (${ap.decision}).` });
+        }
+      }
       // Which approvals apply here is this machine's choice, kept in your own
       // ~/.hush (policy.ts setLocalApprovals) — never the repository's file,
       // which a repository can only add approvals to.
       assertProjectHushDir(ctx.hushDir);
-      setLocalApprovals(hushHome(), ctx.hushDir, [...new Set(requireApproval as string[])]);
+      setLocalApprovals(hushHome(), ctx.hushDir, nextApprovals);
       if (approvalTtlSeconds !== undefined) {
         // How long an Allow lasts is the project's setting (capped by your floor).
         const policyPath = join(ctx.hushDir, "policy.json");
@@ -1101,7 +1197,15 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
     /** The Activity section: the last 100 lines of the local access log, newest first. */
     case "/api/audit": {
       const path = join(ctx.hushDir, "audit.log");
-      const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : [];
+      // Read only the last 512 KB of a regular file (O_NOFOLLOW) so a huge log
+      // or a planted symlink/FIFO never stalls or OOMs the UI server.
+      let raw: string | null = null;
+      try {
+        raw = readRegularBounded(path, 512 * 1024, { tail: true });
+      } catch {
+        raw = null;
+      }
+      const lines = raw ? raw.split("\n").filter(Boolean) : [];
       const entries = lines
         .slice(-100)
         .reverse()

@@ -1,0 +1,24 @@
+# GitLab CI template for hush (#14).
+#
+# Prerequisites:
+#   1. Create a scoped CI identity locally:
+#        hush ci create gitlab-ci --sets prod
+#   2. Commit the updated `.hush/vault.json`.
+#   3. Add `HUSH_IDENTITY` as a Masked & Protected CI/CD variable in GitLab
+#      Settings -> CI/CD -> Variables.
+
+.hush_setup:
+  image: node:22-alpine
+  variables:
+    HUSH_VERSION: "0.14.0"
+    HUSH_REQUIRE_ATTESTATION: "0"
+  before_script:
+    - npm install -g "@omarei/hush@${HUSH_VERSION}"
+    - hush verify --env prod
+
+deploy_prod:
+  extends: .hush_setup
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - hush run --use prod -- ./scripts/deploy.sh

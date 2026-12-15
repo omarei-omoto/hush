@@ -148,6 +148,7 @@ function parseTypeSpec(raw: string, where: string): TypeSpec {
  */
 export function parseSchema(text: string, where = SCHEMA_FILE): Rule[] {
   const rules: Rule[] = [];
+  const seen = new Set<string>();
   let pending: Partial<Rule> = {};
   let pendingLine = 0;
 
@@ -197,6 +198,12 @@ export function parseSchema(text: string, where = SCHEMA_FILE): Rule[] {
     const eq = line.indexOf("=");
     const key = (eq === -1 ? line : line.slice(0, eq)).trim();
     if (eq === -1 || !isValidKeyName(key)) return; // not .env-shaped; not ours
+    if (seen.has(key)) {
+      throw new ValidationError(
+        `${where} line ${i + 1}: duplicate rule for "${key}". Put all directives for "${key}" directly above one ${key}= line.`,
+      );
+    }
+    seen.add(key);
     rules.push({
       key,
       required: pending.required === true,

@@ -16,7 +16,7 @@
 import { join } from "node:path";
 import { platform as osPlatform } from "node:os";
 import { stripJsonc } from "./agents.ts";
-import { jsonErrorSummary } from "./vault-files.ts";
+import { isValidKeyName, jsonErrorSummary } from "./vault-files.ts";
 
 export type ConfigFormat = "json" | "jsonc" | "toml" | "yaml";
 
@@ -469,7 +469,7 @@ export interface WrapPlan {
 export function planWraps(findings: Finding[]): WrapPlan[] {
   const byEntry = new Map<string, WrapPlan>();
   for (const f of findings) {
-    if (f.kind !== "env" || !f.entryPath || !f.server) continue;
+    if (f.kind !== "env" || !f.entryPath || !f.server || !isValidKeyName(f.name)) continue;
     const id = JSON.stringify(f.entryPath);
     const plan = byEntry.get(id) ?? { server: f.server, entryPath: f.entryPath, keys: {} };
     plan.keys[f.name] = f.value;
@@ -507,7 +507,12 @@ export function applyWrap(
 ): { ok: true } | { ok: false; reason: string } {
   const entry = entryAt(doc, plan.entryPath);
   if (!entry || typeof entry.command !== "string") return { ok: false, reason: "the server entry is no longer there" };
-  const env = entry.env as Record<string, unknown> | undefined;
+  const envKey = entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)
+    ? "env"
+    : entry.environment && typeof entry.environment === "object" && !Array.isArray(entry.environment)
+      ? "environment"
+      : null;
+  const env = envKey ? (entry[envKey] as Record<string, unknown>) : undefined;
   for (const [k, v] of Object.entries(plan.keys)) {
     if (!env || env[k] !== v) return { ok: false, reason: `${k} changed since it was read` };
   }
@@ -516,7 +521,7 @@ export function applyWrap(
   entry.args = [...launch.args, entry.command, ...args];
   entry.command = launch.command;
   for (const k of Object.keys(plan.keys)) delete env![k];
-  if (Object.keys(env!).length === 0) delete entry.env;
+  if (envKey && Object.keys(env!).length === 0) delete entry[envKey];
   return { ok: true };
 }
 

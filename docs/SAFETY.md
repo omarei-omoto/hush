@@ -120,8 +120,12 @@ tool that returns one.
   email, no server.
 - Each person's own library for personal keys; the repo records only *which*
   sets a project uses, by name.
-- CI gets its own identity (`hush id --create` on a throwaway machine, then
-  `hush team add ci <pk>`) that you can revoke on its own.
+- CI gets its own scoped identity (`hush ci create <name> --sets …`) that reads
+  only the sets it needs, can never sign or act as admin, and can be revoked on
+  its own without rotating other sets.
+- Post-quantum hybrid encryption (`hush secure --pq`) upgrades the vault to
+  `hush/v4` (X-Wing: `ML-KEM-768 + X25519`) and includes `onlyIn`/`project`
+  folder restrictions inside the admin signature.
 
 **Turn on**
 
@@ -154,10 +158,10 @@ tool that returns one.
 | rung | what it gives you | how |
 |---|---|---|
 | 1 | secrets are encrypted at rest; no plaintext `.env` in the project | `hush init`, `hush add .env --as …`, delete the file |
-| 2 | your key is in the OS keychain, not a loose file | `hush secure` |
+| 2 | your key is in the OS keychain (macOS Keychain, Windows DPAPI, Linux Secret Service), not a loose file | `hush secure` |
 | 3 | using a credential needs your approval, and your own floor keeps it on | answer *yes* to the agent question, or `hush secure` |
-| 4 | approval needs your fingerprint, not a click | `hush biometry setup`, `"biometry": "required"` |
-| 5 | your key cannot be copied off this machine | `hush age` with a hardware plugin |
+| 4 | approval needs your fingerprint, not a click (Touch ID, Windows Hello, or paired phone/Mac WebAuthn passkey) | `hush biometry setup` or `hush approvals pair --phone`, `"biometry": "required"` |
+| 5 | your key cannot be copied off this machine | `hush secure --hardware` (macOS Secure Enclave) or `hush age` with a hardware plugin |
 
 `hush level` shows where you are and the one command for the next rung. The
 rung is a strict checklist: a later check never lifts you past an earlier gap.

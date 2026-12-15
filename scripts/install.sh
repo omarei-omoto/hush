@@ -60,6 +60,14 @@ file="hush-$target"
 
 version="${HUSH_VERSION:-}"
 version="${version#v}"
+if [ -n "$version" ]; then
+  case "$version" in
+    *[!0-9A-Za-z.-]* | .* | *..* ) fail "invalid HUSH_VERSION: $version" ;;
+  esac
+  if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+    fail "invalid HUSH_VERSION: $version (expected semver like 0.14.0)"
+  fi
+fi
 if [ -n "${HUSH_DOWNLOAD_BASE:-}" ]; then
   base="${HUSH_DOWNLOAD_BASE%/}"
 elif [ -n "$version" ]; then
@@ -74,9 +82,12 @@ dir="${HUSH_INSTALL_DIR:-$HOME/.local/bin}"
 
 fetch() { # url dest
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https,file' --retry 2 -o "$2" "$1"
+    curl -fsSL --proto '=https,file' --proto-redir '=https' --retry 2 -o "$2" "$1"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$2" "$1"
+    case "$1" in
+      https://*) wget --https-only -q -O "$2" "$1" ;;
+      *) wget -q -O "$2" "$1" ;;
+    esac
   else
     fail "needs curl or wget"
   fi
@@ -111,11 +122,19 @@ if [ "$actual" != "$expected" ]; then
 fi
 say "hush: sha256 ok ($actual)"
 
-if [ "${HUSH_VERIFY_ATTESTATION:-1}" != 0 ] && command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-  if gh attestation verify "$tmp/$file" --repo "$REPO" >/dev/null 2>&1; then
-    say "hush: provenance ok (built by $REPO's release workflow)"
-  else
-    fail "the GitHub attestation for $file does not verify — not installing (HUSH_VERIFY_ATTESTATION=0 skips this check)"
+if [ "${HUSH_VERIFY_ATTESTATION:-1}" != 0 ]; then
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    set -- "$tmp/$file" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml"
+    if [ -n "$version" ]; then
+      set -- "$@" --source-ref "refs/tags/v$version"
+    fi
+    if gh attestation verify "$@" >/dev/null 2>&1; then
+      say "hush: provenance ok (built by $REPO's release workflow)"
+    else
+      fail "the GitHub attestation for $file does not verify — not installing (HUSH_VERIFY_ATTESTATION=0 skips this check)"
+    fi
+  elif [ "${HUSH_REQUIRE_ATTESTATION:-0}" = 1 ]; then
+    fail "HUSH_REQUIRE_ATTESTATION=1 requires an authenticated GitHub CLI (gh) to verify build provenance"
   fi
 fi
 

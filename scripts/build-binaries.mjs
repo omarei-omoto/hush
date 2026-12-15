@@ -34,7 +34,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { basename, join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { arch, platform } from "node:os";
 
@@ -142,7 +142,7 @@ function main() {
   try {
     for (const target of targets) {
       const file = build(entry, target, out);
-      const name = file.slice(out.length + 1);
+      const name = basename(file);
       sums.push(`${sha256(file)}  ${name}`);
       process.stdout.write(`  ✓ ${name}\n`);
     }

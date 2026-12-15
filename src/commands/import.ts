@@ -4,7 +4,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { audit, slugifyEnv } from "../vault.ts";
 import { requireIdentity } from "../identity.ts";
-import { parseImport, IMPORT_FORMATS, type ImportFormat } from "../import.ts";
+import { detectImportFormat, parseImport, IMPORT_FORMATS, type ImportFormat } from "../import.ts";
 import { globalVaultName } from "../library.ts";
 import { type Args, bool, str } from "../cli/args.ts";
 import { bold, die, dim, green, info, warn } from "../cli/output.ts";
@@ -47,15 +47,14 @@ async function cmdImportExport(a: Args): Promise<void> {
   const source = a._[0] ?? a.rest[0];
   if (!source) {
     die(
-      "Usage: hush import <file|-> --as <set> [--format dotenv|json|1password]",
+      `Usage: hush import <file|-> --as <set> [--format ${IMPORT_FORMATS.join("|")}] [--key <NAME>]`,
       "Pipe one in:  doppler secrets download --format json --no-file | hush import - --as Prod",
     );
   }
-  const rawFormat = str(a, "format") ?? "dotenv";
-  if (!IMPORT_FORMATS.includes(rawFormat as ImportFormat)) {
-    die(`Unknown --format "${rawFormat}".`, `Known: ${IMPORT_FORMATS.join(", ")}.`);
+  const explicitFormat = str(a, "format");
+  if (explicitFormat && !IMPORT_FORMATS.includes(explicitFormat as ImportFormat)) {
+    die(`Unknown --format "${explicitFormat}".`, `Known: ${IMPORT_FORMATS.join(", ")}.`);
   }
-  const format = rawFormat as ImportFormat;
 
   let text: string;
   let where: string;
@@ -70,7 +69,8 @@ async function cmdImportExport(a: Args): Promise<void> {
     where = source;
   }
 
-  const { values, notes } = parseImport(text, format, where);
+  const format: ImportFormat = (explicitFormat as ImportFormat | undefined) ?? detectImportFormat(text);
+  const { values, notes } = parseImport(text, format, where, { key: str(a, "key") });
   const names = Object.keys(values);
   if (!names.length) {
     // The common mistake is a JSON export read as dotenv: `{"A":"1"}` has no

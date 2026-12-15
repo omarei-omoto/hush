@@ -98,6 +98,15 @@ describe("the site's content", () => {
       assert.match(txt, /^Contact: https:\/\/github\.com\/omarei-omoto\/hush\/security\/advisories\/new$/m);
       assert.match(txt, /^Expires: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/m);
       assert.match(txt, /^Policy: https:\/\/tryhush\.dev\/security\/$/m);
+      // SEO & AEO machine-readable artifacts.
+      const robots = readFileSync(join(site, "public", "robots.txt"), "utf8");
+      assert.match(robots, /Sitemap: https:\/\/tryhush\.dev\/sitemap-index\.xml/);
+      assert.match(robots, /Disallow: \/demo\//);
+      const llms = readFileSync(join(site, "public", "llms.txt"), "utf8");
+      assert.match(llms, /^# hush/m);
+      assert.match(llms, /https:\/\/tryhush\.dev\/guide\/sets\//);
+      const llmsFull = readFileSync(join(site, "public", "llms-full.txt"), "utf8");
+      assert.match(llmsFull, /Source: https:\/\/tryhush\.dev\/overview\//);
     } finally {
       r.cleanup();
     }
@@ -117,9 +126,10 @@ describe("the site's content", () => {
       "",
       "and `[inline](sets.md)` too, but [this](sets.md) changes.",
     ].join("\n");
-    const { title, body } = convert(md, "docs/guide/x.md", { published: new Set(["docs/guide/sets.md"]) });
+    const { title, description, body } = convert(md, "docs/guide/x.md", { published: new Set(["docs/guide/sets.md"]) });
     assert.equal(title, "The hush guide");
-    assert.match(body, /^---\ntitle: "The hush guide"\neditUrl: ".*\/edit\/main\/docs\/guide\/x\.md"\n---\n/);
+    assert.ok(description.length > 20, "each page gets a non-empty meta description");
+    assert.match(body, /^---\ntitle: "The hush guide"\neditUrl: ".*\/edit\/main\/docs\/guide\/x\.md"\ndescription: ".*"\n---\n/);
     assert.ok(!body.includes("# The"), "the heading is still in the body");
     assert.match(body, /:::caution\[Warning\]\nRead \[this\]\(\/guide\/sets\/\) first\.\n:::/);
     assert.ok(body.includes("```md\n[a link in code](sets.md)\n> [!NOTE]\n```"), body);

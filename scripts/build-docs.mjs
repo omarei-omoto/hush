@@ -63,7 +63,8 @@ const plain = (s) =>
   s
     .replace(/<[^>]+>/g, "")
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/[`*_]/g, "")
+    .replace(/[`*]/g, "")
+    .replace(/(^|[\s(])_([^_\n]+)_(?=[\s.,;:!?)]|$)/g, "$1$2")
     .trim();
 
 const FENCE = /^\s*(`{3,}|~{3,})/;
@@ -131,10 +132,83 @@ function rewriteLinks(lines, link) {
   });
 }
 
+/** Hand-crafted high-CTR meta descriptions for primary landing and pillar pages. */
+const PAGE_DESCRIPTIONS = {
+  "README.md": "Envelope-encrypted team secrets your AI coding agent can use but never read: install hush, zero dependencies, post-quantum hush/v4, and MCP setup.",
+  "docs/guide/README.md": "Complete hush documentation guide: setup, AI coding agents (MCP), post-quantum hush/v4 encryption, WebAuthn phone approvals, CI, and team workflows.",
+  "docs/guide/comparisons.md": "Honest side-by-side comparison of hush vs Varlock, dotenvx, Mozilla SOPS, Doppler, Infisical, and 1Password CLI for teams and AI coding agents.",
+  "docs/guide/ai-agent-secrets.md": "Stop Claude Code, Cursor, Codex, Gemini CLI, and MCP agents from reading plaintext .env files while letting them run commands, API calls, and deploys.",
+  "docs/guide/post-quantum-and-passkeys.md": "Upgrade git-committed vaults to post-quantum hybrid hush/v4 (X-Wing ML-KEM-768 + X25519) and approve runs with iPhone Face ID or Android fingerprint.",
+  "docs/guide/commands.md": "Complete CLI command reference for hush: daily commands, sets, team sharing, post-quantum security, WebAuthn phone approvals, schema, diff, and CI.",
+  "docs/guide/setting-up.md": "Set up hush in minutes with `hush start` or your coding agent: create a keychain identity, encrypt .env files, connect MCP, and enable approvals.",
+  "docs/guide/sending-keys-to-your-hosts.md": "Push secrets with `hush push` to Cloudflare, Vercel, Convex, Fly.io, Railway, Firebase, GitHub Actions, GitLab CI, GCP, and more over stdin only.",
+  "docs/guide/sets.md": "Organize credentials into named sets in your project vault or personal library, layer sets in order, group them, and restrict sets to specific folders.",
+  "docs/guide/keys-in-your-agents-configs.md": "Find plaintext API keys hardcoded in Claude Code, Cursor, Codex, Windsurf, Gemini CLI, VS Code, and Zed configs and wrap them through hush with --fix.",
+  "docs/guide/several-keys-for-one-service.md": "Manage multiple accounts per service (personal, work, client) in hush with named sets and choose which set each project or command uses.",
+  "SECURITY.md": "hush threat model, security guarantees, post-quantum hush/v4 X-Wing, WebAuthn UV=1 approvals, known trade-offs, and private vulnerability reporting.",
+  "docs/SAFETY.md": "Practical security guide for using hush solo, with an AI coding agent, or across a team — and where software keys stop and hardware rung 5 begins.",
+  "docs/TAILNET.md": "Run a hush MCP & lease broker on your Tailscale tailnet with WireGuard whois identity, per-user approvals, and automatic /approve phone passkeys.",
+  "docs/BIOMETRY.md": "Biometric and hardware-backed unlock in hush: macOS Touch ID, Secure Enclave (CryptoKit), Windows Hello, WebAuthn phone passkeys, and age hardware plugins.",
+  "docs/ARCHITECTURE.md": "Inside hush's zero-dependency architecture: envelope encryption, X-Wing post-quantum wraps, signed headers, redaction, MCP server, and broker design.",
+};
+
+/** Extract a clean, unique 120-160 char meta description from the first prose paragraph. */
+export function extractDescription(md, src, fallbackTitle) {
+  if (PAGE_DESCRIPTIONS[src]) return PAGE_DESCRIPTIONS[src];
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  let fence = null;
+  let para = [];
+  const flush = () => {
+    const text = plain(para.join(" "))
+      .replace(/^Short answer:\s*/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    para = [];
+    return text;
+  };
+  for (const raw of lines) {
+    const m = FENCE.exec(raw);
+    if (m) {
+      fence = fence ? null : m[1];
+      continue;
+    }
+    if (fence) continue;
+    const t = raw.trim();
+    if (!t) {
+      if (para.length) {
+        const candidate = flush();
+        if (candidate.length >= 40) return truncateDescription(candidate);
+      }
+      continue;
+    }
+    if (/^(#|<!--|<|\[!\[|\||> \[!|:::|---+$|\*\*\*+$)/.test(t)) {
+      if (para.length) {
+        const candidate = flush();
+        if (candidate.length >= 40) return truncateDescription(candidate);
+      }
+      continue;
+    }
+    if (/^[-*+]\s/.test(t) && !para.length) continue;
+    para.push(t.replace(/^>\s?/, ""));
+  }
+  if (para.length) {
+    const candidate = flush();
+    if (candidate.length >= 20) return truncateDescription(candidate);
+  }
+  return `${fallbackTitle} — hush documentation for zero-dependency, envelope-encrypted team and AI-agent secrets.`;
+}
+
+function truncateDescription(text, max = 158) {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const space = cut.lastIndexOf(" ");
+  return (space > 80 ? cut.slice(0, space) : cut).replace(/[.,;:\-–—]+$/, "") + "…";
+}
+
 /** The README's page: its header (banner, tagline, badges) is GitHub's, and it has no heading of its own. */
 const OVERVIEW = {
   title: "Overview",
-  description: "Envelope-encrypted team secrets your AI agent can use but never read: what hush is, how to install it, and where to start.",
+  description: PAGE_DESCRIPTIONS["README.md"],
 };
 
 /**
@@ -181,10 +255,12 @@ export function convert(md, src, { published, branch = "main", dir = root }) {
   }
   lines = outsideCode(lines, (prose) => rewriteLinks(asides(prose), link));
 
+  const resolvedTitle = title ?? posix.basename(src, ".md");
+  const description = extractDescription(md, src, resolvedTitle);
   const front = readme
     ? { ...OVERVIEW, editUrl: `${REPO}/edit/${branch}/${src}` }
-    : { title: title ?? posix.basename(src, ".md"), editUrl: `${REPO}/edit/${branch}/${src}` };
-  return { title: front.title, body: `---\n${yaml(front)}---\n\n${lines.join("\n").trim()}\n` };
+    : { title: resolvedTitle, editUrl: `${REPO}/edit/${branch}/${src}`, description };
+  return { title: front.title, description: front.description, body: `---\n${yaml(front)}---\n\n${lines.join("\n").trim()}\n`, cleanMd: lines.join("\n").trim() };
 }
 
 /** Enough YAML for the frontmatter above: strings are JSON-quoted, which YAML reads as-is. */
@@ -235,19 +311,24 @@ export function buildContent(site, { dir = root, branch = "main", siteUrl = "htt
 
   const seen = new Map();
   const titles = new Map();
+  const descriptions = new Map();
+  const cleanBodies = new Map();
   const written = [];
   for (const src of sources) {
     const slug = slugOf(src);
     if (seen.has(slug)) throw new Error(`${seen.get(slug)} and ${src} would both be ${urlOf(slug)}`);
     seen.set(slug, src);
-    const { title, body } = convert(readFileSync(join(dir, src), "utf8"), src, { published, branch, dir });
+    const { title, description, body, cleanMd } = convert(readFileSync(join(dir, src), "utf8"), src, { published, branch, dir });
     titles.set(src, title);
+    descriptions.set(src, description);
+    cleanBodies.set(src, cleanMd);
     const file = join(content, fileOf(slug));
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, body);
     written.push({ src, slug, file: fileOf(slug) });
   }
-  writeFileSync(join(site, "src", "sidebar.json"), JSON.stringify(sidebar(published, titles, dir), null, 2) + "\n");
+  const builtSidebar = sidebar(published, titles, dir);
+  writeFileSync(join(site, "src", "sidebar.json"), JSON.stringify(builtSidebar, null, 2) + "\n");
 
   // Images the pages show (the demo GIF, the logos), at /assets/.
   if (existsSync(join(dir, "assets"))) cpSync(join(dir, "assets"), join(pub, "assets"), { recursive: true });
@@ -280,6 +361,126 @@ export function buildContent(site, { dir = root, branch = "main", siteUrl = "htt
   // A custom domain needs a CNAME file at the root of what GitHub Pages serves.
   const host = new URL(siteUrl).host;
   if (!host.endsWith(".github.io")) writeFileSync(join(pub, "CNAME"), host + "\n");
+
+  // robots.txt: explicitly welcome search & AI answer engines, keep /demo/ (noindex) out, point to sitemap.
+  writeFileSync(
+    join(pub, "robots.txt"),
+    [
+      "# tryhush.dev robots.txt",
+      "# Search engines and AI answer engines are welcome to index all documentation.",
+      `# LLM-friendly markdown index: ${siteUrl}llms.txt`,
+      `# Full documentation corpus:  ${siteUrl}llms-full.txt`,
+      "",
+      "User-agent: *",
+      "Allow: /",
+      "Disallow: /demo/",
+      "",
+      "User-agent: OAI-SearchBot",
+      "Allow: /",
+      "Disallow: /demo/",
+      "",
+      "User-agent: ChatGPT-User",
+      "Allow: /",
+      "Disallow: /demo/",
+      "",
+      "User-agent: ClaudeBot",
+      "Allow: /",
+      "Disallow: /demo/",
+      "",
+      "User-agent: Claude-SearchBot",
+      "Allow: /",
+      "Disallow: /demo/",
+      "",
+      "User-agent: PerplexityBot",
+      "Allow: /",
+      "Disallow: /demo/",
+      "",
+      "User-agent: Google-Extended",
+      "Allow: /",
+      "Disallow: /demo/",
+      "",
+      `Sitemap: ${siteUrl}sitemap-index.xml`,
+      "",
+    ].join("\n"),
+  );
+
+  // llms.txt (https://llmstxt.org) + llms-full.txt for AI answer engines & coding agents.
+  const pkgPath = join(dir, "package.json");
+  const version = existsSync(pkgPath) ? JSON.parse(readFileSync(pkgPath, "utf8")).version : "0.14.0";
+  const bySlug = new Map(written.map((w) => [w.slug, w.src]));
+  const llmsLines = [
+    "# hush",
+    "",
+    `> Envelope-encrypted, zero-dependency, git-committed team secrets manager (v${version}, MIT) built so AI coding agents (Claude Code, Cursor, Codex, Gemini CLI, Windsurf, VS Code, Zed, Cline) can run commands, API requests, and deploys with your keys while never seeing plaintext values.`,
+    "",
+    "## Quick Facts",
+    "",
+    `- Website: ${siteUrl}`,
+    `- Repository: ${REPO}`,
+    "- npm package: `@omarei/hush` (`npm install -g @omarei/hush`)",
+    "- Homebrew: `brew install omarei-omoto/tap/hush`",
+    "- Standalone binary (macOS & Linux): `curl -fsSL https://raw.githubusercontent.com/omarei-omoto/hush/main/scripts/install.sh | sh`",
+    "- License: MIT · Zero runtime dependencies · Platforms: macOS, Linux, Windows",
+    "- Encryption: AES-256-GCM per value; `hush/v3` X25519 + Ed25519 signed headers; opt-in post-quantum `hush/v4` IETF X-Wing (`ML-KEM-768 + X25519`) with signed `onlyIn`/`project` folder rules",
+    "- Human approvals: native dialogs, macOS Touch ID, Windows Hello, and zero-app WebAuthn passkeys (`UP=1, UV=1`) on iPhone Face ID, Android Fingerprint, or another Mac over Tailscale",
+    "- Hardware non-extractable keys: macOS Secure Enclave (CryptoKit, no Apple Developer ID needed) and `age` hardware plugins (YubiKey, TPM)",
+    "- Secret pushing: `hush push` sends secrets over stdin (never argv) to 14 hosting providers (Cloudflare Workers/Pages, Vercel, Convex, Fly.io, Railway, Firebase, GitHub Actions, GitLab CI, GCP Secret Manager, Koyeb, Fastly, Pulumi, SST)",
+    `- Full markdown corpus for RAG / deep ingestion: ${siteUrl}llms-full.txt`,
+    "",
+  ];
+  for (const group of builtSidebar) {
+    llmsLines.push(`## ${group.label}`, "");
+    for (const item of group.items) {
+      const src = bySlug.get(item.slug);
+      const desc = src ? descriptions.get(src) : "";
+      const fullUrl = `${siteUrl}${item.slug}/`;
+      llmsLines.push(`- [${item.label}](${fullUrl})${desc ? `: ${desc}` : ""}`);
+    }
+    llmsLines.push("");
+  }
+  writeFileSync(join(pub, "llms.txt"), llmsLines.join("\n"));
+
+  const FULL_CORPUS_SOURCES = [
+    "README.md",
+    "docs/guide/comparisons.md",
+    "docs/guide/ai-agent-secrets.md",
+    "docs/guide/post-quantum-and-passkeys.md",
+    "docs/guide/setting-up.md",
+    "docs/guide/commands.md",
+    "docs/guide/how-the-crypto-works.md",
+    "docs/guide/sending-keys-to-your-hosts.md",
+    "docs/guide/coming-from-another-tool.md",
+    "docs/guide/ci.md",
+    "docs/guide/relay-deploy.md",
+    "SECURITY.md",
+    "docs/SAFETY.md",
+    "docs/TAILNET.md",
+    "docs/BIOMETRY.md",
+    "docs/ARCHITECTURE.md",
+  ].filter((s) => published.has(s));
+
+  const fullParts = [
+    `# hush v${version} — Complete Documentation Corpus`,
+    "",
+    `Canonical index: ${siteUrl}llms.txt`,
+    `Website: ${siteUrl}`,
+    `GitHub: ${REPO}`,
+    "",
+  ];
+  for (const src of FULL_CORPUS_SOURCES) {
+    const slug = slugOf(src);
+    fullParts.push(
+      "---",
+      "",
+      `# ${titles.get(src) ?? src}`,
+      `Source: ${siteUrl}${slug}/`,
+      "",
+      cleanBodies.get(src) ?? "",
+      "",
+    );
+  }
+  writeFileSync(join(pub, "llms-full.txt"), fullParts.join("\n"));
+
   return written;
 }
 

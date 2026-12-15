@@ -22,6 +22,7 @@ export default defineConfig({
       favicon: "/favicon.svg",
       social: [{ icon: "github", label: "GitHub", href: "https://github.com/omarei-omoto/hush" }],
       sidebar,
+      components: { Head: "./src/components/Head.astro" },
       customCss: ["./src/styles/hush.css"],
       head: [
         { tag: "meta", attrs: { property: "og:image", content: `${SITE}/assets/social-preview.jpg` } },

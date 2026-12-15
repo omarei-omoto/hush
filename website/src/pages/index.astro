@@ -13,24 +13,99 @@ import { Hero } from "../components/landing/Hero";
 import { HowItWorks } from "../components/landing/HowItWorks";
 import { Commands } from "../components/landing/Commands";
 import { Features } from "../components/landing/Features";
+import { Faq, FAQ_ITEMS } from "../components/landing/Faq";
 import { Install } from "../components/landing/Install";
 
 const SITE = "https://tryhush.dev";
 const REPO = "https://github.com/omarei-omoto/hush";
+const NPM = "https://www.npmjs.com/package/@omarei/hush";
 const version = pkg.version.split(".").slice(0, 2).join(".");
 const title = "hush — secrets your AI agent can use but never read";
 const description =
-  "Envelope-encrypted team secrets that live in your repo. Your coding agent runs your app with your keys and only ever sees [redacted]. No server, no account, no shared password.";
+  "Envelope-encrypted, zero-dependency, git-committed team secrets with blind MCP tools for Claude Code, Cursor & Codex, post-quantum hush/v4 (X-Wing), and phone passkey approvals.";
 // The marks as inline SVG in currentColor, so they follow the theme; the label is on the link.
 const quiet = (svg: string) => svg.replace(' role="img" aria-label="hush"', ' aria-hidden="true" class="h-full w-auto"');
 
 const nav = [
   { label: "Guide", href: "/guide/" },
+  { label: "Compare", href: "/guide/comparisons/" },
   { label: "Overview", href: "/overview/" },
   { label: "Security", href: "/security/" },
   { label: "Changelog", href: "/changelog/" },
 ];
 const agents = ["Claude Code", "Codex", "Cursor", "Windsurf", "Gemini CLI", "VS Code", "Zed", "Cline"];
+
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": `${SITE}/#website`,
+      url: `${SITE}/`,
+      name: "hush",
+      description,
+      inLanguage: "en",
+      publisher: { "@id": `${SITE}/#org` },
+    },
+    {
+      "@type": "Organization",
+      "@id": `${SITE}/#org`,
+      name: "hush",
+      url: `${SITE}/`,
+      sameAs: [REPO, NPM],
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": `${SITE}/#software`,
+      name: "hush",
+      alternateName: "@omarei/hush",
+      description,
+      url: `${SITE}/`,
+      applicationCategory: "DeveloperApplication",
+      applicationSubCategory: "Secrets Management",
+      operatingSystem: "macOS, Linux, Windows",
+      softwareVersion: pkg.version,
+      license: "https://opensource.org/licenses/MIT",
+      isAccessibleForFree: true,
+      codeRepository: REPO,
+      downloadUrl: `${REPO}/releases/latest`,
+      installUrl: NPM,
+      sameAs: [REPO, NPM],
+      author: {
+        "@type": "Person",
+        name: "Omar Marei",
+        url: "https://github.com/omarei-omoto",
+      },
+      offers: {
+        "@type": "Offer",
+        price: "0",
+        priceCurrency: "USD",
+      },
+      featureList: [
+        "Zero runtime dependencies (single binary or npm package)",
+        "Git-committed AES-256-GCM envelope-encrypted vaults (.hush/vault.json)",
+        "Post-quantum hybrid hush/v4 (IETF X-Wing: ML-KEM-768 + X25519) verified against OpenSSL 3.6",
+        "Blind MCP server for Claude Code, Cursor, Codex, Windsurf, Gemini CLI, VS Code, Zed, and Cline",
+        "Pre-execution approvals via Touch ID, Windows Hello, native dialogs, and zero-app WebAuthn phone passkeys (UV=1)",
+        "Non-extractable macOS Secure Enclave (CryptoKit) and age hardware plugin keys (YubiKey / TPM)",
+        "Stdin-only secret push to 14 hosting providers (Cloudflare, Vercel, Fly.io, Railway, GitHub Actions, GitLab CI, GCP, and more)",
+        "Readable git vault diff driver, key-by-key merge driver, pre-commit guard, .env.schema generator, and 5-shell completions",
+      ],
+    },
+    {
+      "@type": "FAQPage",
+      "@id": `${SITE}/#faq`,
+      mainEntity: FAQ_ITEMS.map((item) => ({
+        "@type": "Question",
+        name: item.q,
+        acceptedAnswer: {
+          "@type": "Answer",
+          text: item.a,
+        },
+      })),
+    },
+  ],
+};
 ---
 
 <!doctype html>
@@ -40,17 +115,28 @@ const agents = ["Claude Code", "Codex", "Cursor", "Windsurf", "Gemini CLI", "VS 
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
     <link rel="canonical" href={`${SITE}/`} />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="sitemap" href="/sitemap-index.xml" />
+    <link rel="alternate" type="text/markdown" href="/llms.txt" title="LLM documentation index" />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="hush" />
+    <meta property="og:locale" content="en_US" />
     <meta property="og:url" content={`${SITE}/`} />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:image" content={`${SITE}/assets/social-preview.jpg`} />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta property="og:image:alt" content="hush — secrets your AI agent can use but never read" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={`${SITE}/assets/social-preview.jpg`} />
     <meta name="theme-color" content="#0e0e0d" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#f2f1ed" media="(prefers-color-scheme: light)" />
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
     {/* The theme the docs remember (Starlight keeps it under this name), before anything paints. */}
     <script is:inline>
       (() => {
@@ -138,6 +224,7 @@ const agents = ["Claude Code", "Codex", "Cursor", "Windsurf", "Gemini CLI", "VS 
         </div>
       </section>
 
+      <Faq />
       <Install client:visible />
 
       <section class="relative isolate overflow-hidden border-t border-border">
@@ -164,9 +251,9 @@ const agents = ["Claude Code", "Codex", "Cursor", "Windsurf", "Gemini CLI", "VS 
         <div class="grid flex-1 grid-cols-2 gap-8 sm:grid-cols-3 md:justify-items-end">
           {
             [
-              { title: "Learn", links: [["The guide", "/guide/"], ["Overview", "/overview/"], ["Setting up", "/guide/setting-up/"], ["Sending keys to hosts", "/guide/sending-keys-to-your-hosts/"]] },
+              { title: "Learn", links: [["The guide", "/guide/"], ["Compare alternatives", "/guide/comparisons/"], ["AI agent secrets", "/guide/ai-agent-secrets/"], ["Post-quantum & passkeys", "/guide/post-quantum-and-passkeys/"], ["Sending keys to hosts", "/guide/sending-keys-to-your-hosts/"]] },
               { title: "Trust", links: [["Security policy", "/security/"], ["Red team", "/red-team/"], ["Review scope", "/review-scope/"], ["Architecture", "/architecture/"]] },
-              { title: "Project", links: [["GitHub", REPO], ["npm", "https://www.npmjs.com/package/@omarei/hush"], ["Changelog", "/changelog/"], ["Contributing", "/contributing/"]] },
+              { title: "Project", links: [["GitHub", REPO], ["npm", NPM], ["llms.txt", "/llms.txt"], ["Changelog", "/changelog/"], ["Contributing", "/contributing/"]] },
             ].map((col) => (
               <div>
                 <div class="text-[12px] font-semibold tracking-[0.1em] text-muted-foreground uppercase">{col.title}</div>

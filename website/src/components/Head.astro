@@ -1,0 +1,68 @@
+---
+/**
+ * Starlight Head override for tryhush.dev:
+ * Adds robots directives, Open Graph image metadata, the llms.txt alternate link,
+ * and per-page JSON-LD structured data (TechArticle + BreadcrumbList) on every docs page.
+ */
+import Default from "@astrojs/starlight/components/Head.astro";
+import pkg from "../../../package.json";
+
+const SITE = "https://tryhush.dev";
+const { entry } = Astro.locals.starlightRoute;
+const pageTitle = entry?.data?.title ?? "hush";
+const pageDesc =
+  entry?.data?.description ??
+  "Envelope-encrypted team secrets your AI coding agent can use but never read.";
+const pathname = Astro.url.pathname.endsWith("/") ? Astro.url.pathname : `${Astro.url.pathname}/`;
+const pageUrl = `${SITE}${pathname}`;
+const isGuide = pathname.startsWith("/guide/") && pathname !== "/guide/";
+
+const breadcrumbs = [
+  { "@type": "ListItem", position: 1, name: "hush", item: `${SITE}/` },
+  ...(isGuide ? [{ "@type": "ListItem", position: 2, name: "Guide", item: `${SITE}/guide/` }] : []),
+  { "@type": "ListItem", position: isGuide ? 3 : 2, name: pageTitle, item: pageUrl },
+];
+
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      "@id": `${pageUrl}#article`,
+      headline: pageTitle,
+      description: pageDesc,
+      url: pageUrl,
+      inLanguage: "en",
+      isPartOf: { "@id": `${SITE}/#website` },
+      about: { "@id": `${SITE}/#software` },
+      author: {
+        "@type": "Person",
+        name: "Omar Marei",
+        url: "https://github.com/omarei-omoto",
+      },
+      publisher: {
+        "@type": "Organization",
+        name: "hush",
+        url: SITE,
+      },
+      image: `${SITE}/assets/social-preview.jpg`,
+      softwareVersion: pkg.version,
+    },
+    {
+      "@type": "BreadcrumbList",
+      "@id": `${pageUrl}#breadcrumb`,
+      itemListElement: breadcrumbs,
+    },
+  ],
+};
+---
+
+<Default><slot /></Default>
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
+<meta property="og:site_name" content="hush" />
+<meta property="og:locale" content="en_US" />
+<meta property="og:image:width" content="1280" />
+<meta property="og:image:height" content="640" />
+<meta property="og:image:alt" content="hush — secrets your AI agent can use but never read" />
+<link rel="alternate" type="text/markdown" href="/llms.txt" title="LLM documentation index" />
+<script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />

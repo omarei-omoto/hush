@@ -132,6 +132,12 @@ export interface EnvMeta {
    */
   onlyIn?: string[];
   /**
+   * API hosts this set's secrets may be sent to by `hush request` / `hush_request`
+   * (e.g. `["api.stripe.com"]` or `["*.fal.run"]`). Stops prompt-injection
+   * exfiltration before an approval prompt is even shown. Signed in hush/v4.
+   */
+  onlyHosts?: string[];
+  /**
    * The group a library set is filed under, by its label ("AI stack"): a
    * folder for organising your global keys, which a project can also use as a
    * whole — a "group:<slug>" link (library.ts).
@@ -301,6 +307,42 @@ export function assertOnlyInPattern(pattern: unknown): void {
   if (/[\u0000-\u001f\u007f]/.test(p)) throw new ValidationError("A folder pattern cannot contain control characters.");
   if (!(p === "~" || p.startsWith("~/") || p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p))) {
     throw new ValidationError(`"${p}" is not a full path. Use one like ~/code/modio-* or /Users/you/work/modio.`);
+  }
+}
+
+/**
+ * A host pattern for a set's `onlyHosts`: e.g. `api.stripe.com`, `*.fal.run`,
+ * or `localhost:3000`. Bare wildcards (`*`), URLs with schemes/paths, and
+ * control/whitespace characters are refused.
+ */
+export function assertOnlyHostPattern(pattern: unknown): void {
+  const p = typeof pattern === "string" ? pattern.trim().toLowerCase() : "";
+  if (!p) throw new ValidationError("--only-hosts needs a hostname, like api.stripe.com or *.fal.run");
+  if (p.length > 253) throw new ValidationError("That host pattern is too long (253 characters at most).");
+  if (/[\s/\\?#@\u0000-\u001f\u007f]/.test(p) || p.includes("://")) {
+    throw new ValidationError(`"${p}" is not a hostname pattern — pass just the host, like api.stripe.com (no https:// or path).`);
+  }
+  const wildcard = p.startsWith("*.");
+  const core = wildcard ? p.slice(2) : p;
+  if (!core || core.includes("*")) {
+    throw new ValidationError(`"${p}" is not a valid host pattern — wildcards are only allowed as a leading subdomain like *.fal.run.`);
+  }
+  if (wildcard && core.includes(":")) {
+    throw new ValidationError(`"${p}": wildcard host patterns cannot include a port.`);
+  }
+  // Allow host or host:port with standard DNS / IPv4 characters.
+  if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d{1,5})?$/.test(core) || core.includes("..")) {
+    throw new ValidationError(`"${p}" is not a valid hostname pattern.`);
+  }
+  if (wildcard && !core.includes(".")) {
+    throw new ValidationError(`"${p}" is too broad — include at least a domain and TLD, like *.fal.run.`);
+  }
+  const colon = core.indexOf(":");
+  if (colon !== -1) {
+    const port = Number(core.slice(colon + 1));
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new ValidationError(`"${p}" has an invalid port number.`);
+    }
   }
 }
 
@@ -1006,6 +1048,18 @@ export function assertVaultShape(data: VaultFile, path: string): void {
             assertOnlyInPattern(pattern);
           } catch {
             bad(`set "${env.slice(0, 40)}" is kept to a folder pattern hush would not write`);
+          }
+        }
+      }
+      if (m.onlyHosts !== undefined) {
+        if (!Array.isArray(m.onlyHosts) || m.onlyHosts.length > 64) {
+          bad(`the allowed hosts of set "${env.slice(0, 40)}" are not a list hush writes`);
+        }
+        for (const pattern of m.onlyHosts as unknown[]) {
+          try {
+            assertOnlyHostPattern(pattern);
+          } catch {
+            bad(`set "${env.slice(0, 40)}" has an allowed host pattern hush would not write`);
           }
         }
       }

@@ -25,7 +25,7 @@ export function Hero({ version }: { version: string }) {
           >
             <span className="shrink-0 rounded-full bg-foreground px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap text-background">New in {version}</span>
             <AnimatedShinyText className="truncate text-muted-foreground" shimmerWidth={140}>
-              Post-quantum hush/v4 (X-Wing) &amp; zero-app phone passkey approvals
+              Trusted devices mesh, host-pinned secrets &amp; post-quantum hush/v4
             </AnimatedShinyText>
             <svg viewBox="0 0 24 24" className="size-3.5 shrink-0 text-muted-foreground transition group-hover:translate-x-0.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
               <path d="M5 12h14M13 6l6 6-6 6" />

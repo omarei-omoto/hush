@@ -2102,3 +2102,72 @@ describe("ui setup checklist", () => {
     assert.ok(!JSON.stringify(st).includes("super-secret"), "a value reached the page");
   });
 });
+
+describe("ui trusted devices (/api/devices)", () => {
+  test("GET and POST /api/devices manage pairing, lock, validation, and refuse unauthenticated unlock", async () => {
+    const g = await api("/api/devices");
+    assert.equal(g.status, 200);
+    const view = (await g.json()) as {
+      self: { name: string; scope: string };
+      computers: unknown[];
+      passkeys: unknown[];
+      unlock: unknown;
+      pairing: null | { active: boolean; computerCode: string; phoneQrDataUri: string };
+    };
+    assert.equal(typeof view.self.name, "string");
+    assert.deepEqual(view.computers, []);
+    assert.deepEqual(view.passkeys, []);
+    assert.equal(view.pairing, null);
+
+    // Start pairing -> returns computer code + CSP-safe SVG QR data URI.
+    const started = await api("/api/devices", { action: "pair-start" });
+    assert.equal(started.status, 200);
+    const pv = (await started.json()) as {
+      pairing: { active: boolean; computerCode: string; phoneQrDataUri: string } | null;
+    };
+    assert.equal(pv.pairing?.active, true);
+    assert.ok(pv.pairing?.computerCode.startsWith("hushdev1:"));
+    assert.ok(pv.pairing?.phoneQrDataUri.startsWith("data:image/svg+xml;base64,"));
+
+    // Stop pairing cleanly.
+    const stopped = await api("/api/devices", { action: "pair-stop" });
+    assert.equal(stopped.status, 200);
+    assert.equal(((await stopped.json()) as { pairing: unknown }).pairing, null);
+
+    // Unlock must be refused when HUSH_BIOMETRY=off and no passkeys are paired.
+    const unlockDenied = await api("/api/devices", { action: "unlock", ttlSeconds: 900 });
+    assert.equal(unlockDenied.status, 403);
+
+    // Lock succeeds cleanly.
+    const locked = await api("/api/devices", { action: "lock" });
+    assert.equal(locked.status, 200);
+
+    // Hardening settings & push alert URL endpoints work and validate input.
+    const setOn = await api("/api/devices", { action: "settings", requireRemoteUnlock: true });
+    assert.equal(setOn.status, 200);
+    assert.equal(((await setOn.json()) as { self: { requireRemoteUnlock: boolean } }).self.requireRemoteUnlock, true);
+    const setOff = await api("/api/devices", { action: "settings", requireRemoteUnlock: false });
+    assert.equal(setOff.status, 200);
+
+    const nOk = await api("/api/devices", { action: "notify", notifyUrl: "https://ntfy.sh/hush-ui-test" });
+    assert.equal(nOk.status, 200);
+    assert.equal(((await nOk.json()) as { self: { notifyUrl: string } }).self.notifyUrl, "https://ntfy.sh/hush-ui-test");
+    assert.equal((await api("/api/devices", { action: "notify", notifyUrl: "http://evil.example/x" })).status, 400);
+    assert.equal((await api("/api/devices", { action: "notify", notifyUrl: "" })).status, 200);
+
+    // /api/env accepts and persists signed API host pinning (onlyHosts) and rejects invalid patterns.
+    const pinned = await api("/api/env", { action: "describe", where: "project", name: "fal/personal", onlyHosts: ["*.fal.run"] });
+    assert.equal(pinned.status, 200);
+    const badHost = await api("/api/env", { action: "describe", where: "project", name: "fal/personal", onlyHosts: ["https://bad.com"] });
+    assert.equal(badHost.status, 400);
+    await api("/api/env", { action: "describe", where: "project", name: "fal/personal", onlyHosts: [] });
+
+    // /api/team add-devices works cleanly when no extra trusted devices are missing.
+    const addDevs = await api("/api/team", { action: "add-devices" });
+    assert.equal(addDevs.status, 200);
+
+    // Bad action and empty join code return 400.
+    assert.equal((await api("/api/devices", { action: "bogus" })).status, 400);
+    assert.equal((await api("/api/devices", { action: "join", code: "" })).status, 400);
+  });
+});

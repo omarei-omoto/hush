@@ -365,6 +365,21 @@ function renderTeam(page){
   if(S.folder.state!=="vault"){
     page.append(h("div",{class:"banner"},icon("info"),h("span",{text:"This project has no vault yet. Adding someone makes one at .hush/vault.json — commit it so they can read it."})));
   }
+  if(S.missingDevices&&S.missingDevices.length){
+    const names=S.missingDevices.map(function(d){return d.name}).join(", ");
+    const addDevsBtn=h("button",{type:"button",class:"btn primary sm",onclick:async function(ev){
+      const b=ev.currentTarget;b.disabled=true;
+      try{
+        const r=await api("/api/team",{action:"add-devices"});
+        await refresh(r);
+        toast(r.notice||"added your trusted computers — commit .hush/vault.json");
+      }finally{if(b.isConnected)b.disabled=false}
+    }},icon("devices"),"Add "+plural(S.missingDevices.length,"trusted computer"));
+    page.append(h("div",{class:"banner",style:"margin-top:12px;justify-content:space-between;flex-wrap:wrap;gap:10px"},
+      h("div",{class:"row",style:"gap:8px;align-items:center"},icon("devices"),
+        h("span",{text:"Your trusted computers not yet in this project's vault: "+names})),
+      addDevsBtn));
+  }
   if(S.members.length){
     const list=h("div",{class:"card list section"});
     S.members.forEach(function(m){
@@ -382,7 +397,7 @@ function renderTeam(page){
     page.append(list);
   }
   const who=h("input",{class:"input",placeholder:"sam",autocomplete:"off"});
-  const pk=h("input",{class:"input mono",placeholder:"hush_pk_… or age1…",autocomplete:"off",spellcheck:"false"});
+  const pk=h("input",{class:"input mono",placeholder:"hush_pq_…, hush_pk_…, hush_se_… or age1…",autocomplete:"off",spellcheck:"false"});
   // Blank means every set. Names give a scoped member just those (signed vaults).
   const only=h("input",{class:"input",placeholder:"every set",autocomplete:"off"});
   const f=h("form",{class:"row",style:"margin-top:14px"},field("Name",who),field("Their public key",pk),
@@ -390,7 +405,7 @@ function renderTeam(page){
   f.onsubmit=async function(ev){
     ev.preventDefault();
     if(!who.value.trim()){who.focus();return}
-    if(!/^(hush_pk_|age1)/.test(pk.value.trim())){toast("that doesn't look like a public key — it starts with hush_pk_ or age1",{error:true});pk.focus();return}
+    if(!/^(hush_pk_|hush_pq_|hush_se_|age1)/.test(pk.value.trim())){toast("that doesn't look like a public key — it starts with hush_pq_, hush_pk_, hush_se_ or age1",{error:true});pk.focus();return}
     const sets=only.value.split(",").map(function(x){return x.trim()}).filter(Boolean);
     const r=await api("/api/team",{name:who.value.trim(),pk:pk.value.trim(),sets:sets});
     await refresh(r);toast(r.vaultCreated?VAULT_MADE:"gave "+who.value.trim()+" access — commit .hush/vault.json");

@@ -20,7 +20,7 @@ import { locateProject, isValidationError } from "./vault.ts";
 import { requireIdentity } from "./identity.ts";
 import { isTrustError } from "./integrity.ts";
 import { type UiCtx, openProjectVault } from "./ui-state.ts";
-import { handleApi, json } from "./ui-api.ts";
+import { handleApi, json, stopUiMeshServer } from "./ui-api.ts";
 import { ensureHelper } from "./biometry.ts";
 
 const TOKEN = randomBytes(24).toString("base64url");
@@ -151,6 +151,10 @@ export function serveUi(opts: { port?: number; open?: boolean } = {}): void {
     } catch (err) {
       return json(res, 500, { error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  server.on("close", () => {
+    void stopUiMeshServer();
   });
 
   const port = opts.port ?? 0;

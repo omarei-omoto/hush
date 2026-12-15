@@ -17,7 +17,7 @@ Even well-behaved coding agents regularly leak plaintext `.env` files in four wa
 |---|---|---|
 | Plaintext `.env` in repo | Encrypted in `.hush/vault.json` (AES-256-GCM per value, classical or post-quantum `hush/v4`), guarded by a pre-commit hook | `hush add .env --as Dev`, `hush git-hook --install` |
 | Secrets printed by commands | `hush_run` injects secrets into one child process and masks every secret value as `[redacted:NAME]` in stdout/stderr | `hush_run`, `hush run -- <cmd>` |
-| Calling third-party APIs | `hush_request` substitutes `$KEY` inside hush's own process (HTTPS only, host allow-list) and redacts the response | `hush_request`, `hush request` |
+| Calling third-party APIs | `hush_request` substitutes `$KEY` inside hush's own process (HTTPS only, global `allowHosts` + signed per-set `--only-hosts`) and redacts the response | `hush_request`, `hush env describe --only-hosts` |
 | Pasting keys into chat | `hush_add_secret` opens a native OS password box on your screen; the value encrypts straight into the vault off-transcript | `hush_add_secret` |
 | Plaintext keys in MCP configs | Scans Claude Code, Cursor, Codex, Windsurf, Gemini CLI, VS Code, and Zed configs and wraps them through `hush run` | `hush scan --agents --fix` |
 | Keys already in past chats | Scans saved agent conversation transcripts locally (read-only) so you know which keys to rotate | `hush scan --transcripts` |
@@ -47,10 +47,13 @@ hush scan --agents --fix
 # 3. Lock in your personal policy floor (repo edits cannot weaken it)
 hush secure --floor
 
-# 4. Optional: upgrade approvals to Touch ID, Windows Hello, or your phone's Face ID / Fingerprint
+# 4. Pin high-value sets to their official API hosts (blocks prompt-injection exfiltration before any prompt!)
+hush env describe stripe --only-hosts api.stripe.com
+
+# 5. Optional: upgrade approvals to Touch ID, Windows Hello, or your phone's Face ID / Fingerprint
 hush secure --biometry
-# or from any phone / other Mac:
-hush approvals pair --phone
+# or link your computers & phone passkeys in one place (also in `hush ui` → Devices):
+hush devices pair
 ```
 
 ## Honest security boundary: software key vs hardware key

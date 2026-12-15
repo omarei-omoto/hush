@@ -29,6 +29,7 @@ import { authenticate, biometryStatus, type BiometryMode, type BiometryResult } 
 import { detectBackend, ttlLabel } from "./dialogs.ts";
 import { approversFor, pairedApprovers, relayApprove } from "./relay.ts";
 import { requestWebAuthnApproval, webAuthnApprovalAvailable, webAuthnHasDedicatedApprover } from "./approvals-web.ts";
+import { activeMeshUnlock, hasMeshPeerApprovers, requestMeshPeerApproval } from "./devices.ts";
 
 export type Decision = "once" | "session" | "deny" | "timeout";
 
@@ -117,7 +118,13 @@ const currentBackend = (deps: Pick<ApprovalDeps, "platform" | "resolveDialogProg
  * action is refused, so a caller about to turn approvals on should say so.
  */
 export function approvalPromptAvailable(): boolean {
-  return Boolean(currentBackend()) || biometryStatus().available || webAuthnApprovalAvailable() || pairedApprovers().length > 0;
+  return (
+    Boolean(currentBackend()) ||
+    biometryStatus().available ||
+    webAuthnApprovalAvailable() ||
+    hasMeshPeerApprovers() ||
+    pairedApprovers().length > 0
+  );
 }
 
 /**
@@ -254,6 +261,32 @@ export async function requestApproval(
   const promptSwitchedOff = process.env.HUSH_NO_DIALOG === "1";
   const biometrySwitchedOff = process.env.HUSH_BIOMETRY === "off";
 
+  // Cross-device biometric unlock: if the user already bio-authed on one of
+  // their trusted devices on this LAN/Tailnet within the bounded unlock window,
+  // honor that Ed25519-signed grant for routine secret use ("run" / "request").
+  // Plaintext reveals ("reveal") and vault mutations ("add") always ask fresh.
+  if (
+    (req.action === "run" || req.action === "request") &&
+    !req.noCache &&
+    !req.noRelay &&
+    !promptSwitchedOff &&
+    !biometrySwitchedOff
+  ) {
+    const meshUnlock = await activeMeshUnlock();
+    if (meshUnlock) {
+      if (req.sessionGrant !== false) {
+        granted.set(key, Math.min(Date.now() + req.ttlSeconds * 1000, meshUnlock.grant.expiresAt));
+      }
+      return {
+        decision: req.sessionGrant === false ? "once" : "session",
+        code,
+        cached: true,
+        via: "biometry",
+        note: `unlocked via ${meshUnlock.deviceName} (biometric mesh)`,
+      };
+    }
+  }
+
   // A broker request from someone with their own paired phone/Mac passkey or relay device: ask them there.
   if (req.approverFor && !req.noRelay && !biometrySwitchedOff && webAuthnHasDedicatedApprover(req.approverFor)) {
     return viaWebAuthn(hushDir, req, code, timeoutMs);
@@ -287,7 +320,11 @@ export async function requestApproval(
       return viaWebAuthn(hushDir, req, code, timeoutMs);
     }
     if (mode === "required") {
-      // No fingerprint here; a paired approver's fingerprint will do.
+      // No fingerprint here; a trusted device on LAN/Tailnet or a paired relay approver will do.
+      if (!req.noRelay && !biometrySwitchedOff && hasMeshPeerApprovers()) {
+        const peer = await viaMeshPeer(hushDir, req, code, timeoutMs, true);
+        if (peer) return peer;
+      }
       if (!req.noRelay && !biometrySwitchedOff && approversFor(req.approverFor).length) return viaRelay(hushDir, req, code, timeoutMs, true);
       return {
         decision: "deny",
@@ -303,6 +340,10 @@ export async function requestApproval(
   const backend = currentBackend(deps);
   if (!backend && !promptSwitchedOff && webAuthnApprovalAvailable(req.approverFor)) {
     return viaWebAuthn(hushDir, req, code, timeoutMs);
+  }
+  if (!backend && !req.noRelay && !promptSwitchedOff && hasMeshPeerApprovers()) {
+    const peer = await viaMeshPeer(hushDir, req, code, timeoutMs, false);
+    if (peer) return peer;
   }
   if (!backend && !req.noRelay && !promptSwitchedOff && approversFor(req.approverFor).length) {
     return viaRelay(hushDir, req, code, timeoutMs, false);
@@ -375,6 +416,42 @@ async function viaWebAuthn(
     code,
     cached: false,
     via: outcome.via,
+    ...(outcome.note ? { note: outcome.note } : {}),
+  };
+}
+
+/**
+ * The approval, answered directly over LAN/Tailnet by a trusted computer
+ * (e.g. Touch ID on your Mac when approving a command on your Linux/Windows PC).
+ */
+async function viaMeshPeer(
+  hushDir: string,
+  req: ApprovalRequest,
+  code: string,
+  timeoutMs: number,
+  biometry: boolean,
+): Promise<ApprovalResult | null> {
+  const sessionGrant = req.sessionGrant !== false;
+  const outcome = await requestMeshPeerApproval(
+    {
+      action: req.action,
+      summary: req.summary,
+      detail: req.detail ?? [],
+      code,
+      ttlSeconds: sessionGrant ? req.ttlSeconds : null,
+      biometry,
+    },
+    timeoutMs,
+  );
+  if (!outcome) return null;
+  if (outcome.decision === "session" && !req.noCache) {
+    granted.set(grantKey(hushDir, req.scope), Date.now() + req.ttlSeconds * 1000);
+  }
+  return {
+    decision: outcome.decision,
+    code,
+    cached: false,
+    via: outcome.via === "biometry" ? "biometry" : outcome.via === "dialog" ? "dialog" : "none",
     ...(outcome.note ? { note: outcome.note } : {}),
   };
 }

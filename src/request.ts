@@ -30,6 +30,7 @@
  *     turns any allowed host into a way to hand the credential to another one.
  */
 import { Redactor } from "./redact.ts";
+import { hostAllowed } from "./policy.ts";
 import { ValidationError } from "./vault.ts";
 
 /** Where in the request a `$NAME` may be replaced by its value. */
@@ -68,6 +69,11 @@ export interface RequestInput {
    * `.env.schema`'s `@sensitive=false`, so the mask keeps meaning something.
    */
   redactOmit?: string[];
+  /**
+   * Per-key API host allowlists (`key -> ["api.stripe.com", ...]`), derived
+   * from each set's `onlyHosts`. Enforced before any approval or network send.
+   */
+  hostBounds?: Record<string, string[]>;
 }
 
 export interface RequestResult {
@@ -294,6 +300,20 @@ export function prepare(input: RequestInput): Prepared {
         `Use hush_list_sets to see the names that exist, check the $NAME spelling, ` +
         `or write $$NAME for a literal dollar sign.`,
     );
+  }
+
+  // Per-key / per-set host pinning: stop prompt-injection exfiltration BEFORE
+  // an approval dialog even appears or any byte leaves the machine.
+  if (input.hostBounds) {
+    for (const key of used) {
+      const allowed = input.hostBounds[key];
+      if (allowed?.length && !hostAllowed(allowed, url.hostname, url.host)) {
+        throw new ValidationError(
+          `Refused: "${key}" is pinned to ${allowed.join(", ")} and cannot be sent to ${url.host}. ` +
+            `Update the set's allowed hosts (hush env describe <set> --only-hosts …) if this destination is intentional.`,
+        );
+      }
+    }
   }
 
   const method = deriveMethod(input.method, body !== undefined);

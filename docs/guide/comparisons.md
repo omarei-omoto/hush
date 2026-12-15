@@ -8,8 +8,8 @@
 |---|---|---|---|---|---|---|
 | Git-committed encrypted vault | Yes (`.hush/vault.json`) | No (schema + external backends) | Yes (`.env` encrypted in place) | Yes (YAML/JSON/env) | No (hosted / self-hosted server) | No (cloud vault) |
 | Zero runtime dependencies | Yes (single binary or 0-dep npm) | No | No | Yes (Go binary) | No / CLI + server | Yes (binary + account) |
-| Blind AI agent execution via MCP | Built-in (`hush_run`, `hush_request`, `hush_push`, `hush_add_secret`) | Schema & redaction focus | No native MCP | No | Separate MCP / server | No native blind MCP |
-| Pre-execution human approval | Touch ID, Windows Hello, native dialogs, zero-app phone WebAuthn (`UV=1`) | No | No | No | Web RBAC | Touch ID / system prompt |
+| Blind AI agent execution via MCP | Built-in (`hush_run`, `hush_request`, `hush_push`, `hush_add_secret`) + signed per-set `--only-hosts` | Schema & redaction focus | No native MCP | No | Separate MCP / server | No native blind MCP |
+| Pre-execution human approval & multi-device unlock | Touch ID, Windows Hello, zero-app phone WebAuthn (`UV=1`), bio-auth once across LAN/Tailnet (`hush devices`) | No | No | No | Web RBAC | Touch ID / system prompt |
 | Post-quantum hybrid encryption | Yes (`hush/v4` X-Wing: `ML-KEM-768 + X25519`) | Via external backend | No (secp256k1 ECIES) | Via `age` PQ plugin | TLS / server KMS | Cloud SRP / AES |
 | Signed vault membership & folder rules | Yes (Ed25519 admin header + rollback pinning) | No | No | Partial (MAC over values) | Server-side audit | Server-side RBAC |
 | Push secrets to hosting CLIs on stdin | Built-in (14 hosts, stale-push tracking) | No | No | No | Cloud sync integrations | No |

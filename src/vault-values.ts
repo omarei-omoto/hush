@@ -4,7 +4,7 @@
  * file); `Vault` (vault.ts) adds how a vault is made and who can read it.
  */
 import { SCHEME_V4, sealValue, openValue, ValidationError, type Opener } from "./crypto.ts";
-import { assertScopeName, assertKeyName, assertValueSize, assertOnlyInPattern, trimNote, safeText, type SecretEntry, type EnvMeta } from "./vault-files.ts";
+import { assertScopeName, assertKeyName, assertValueSize, assertOnlyInPattern, assertOnlyHostPattern, trimNote, safeText, type SecretEntry, type EnvMeta } from "./vault-files.ts";
 import { VaultCore } from "./vault-core.ts";
 
 export abstract class VaultValues extends VaultCore {
@@ -124,6 +124,8 @@ export abstract class VaultValues extends VaultCore {
     source?: string;
     /** Folders it may be used in; absent means anywhere. */
     onlyIn?: string[];
+    /** API hosts this set's secrets may be sent to; absent means any host policy allows. */
+    onlyHosts?: string[];
     /** The group it is filed under, in a library. */
     group?: string;
     /** The one project it belongs to, when it is kept only there. */
@@ -150,6 +152,9 @@ export abstract class VaultValues extends VaultCore {
           source: safeText(meta.source, 200),
           ...(Array.isArray(meta.onlyIn) && meta.onlyIn.length
             ? { onlyIn: meta.onlyIn.map((p) => safeText(p, 300) ?? "?") }
+            : {}),
+          ...(Array.isArray(meta.onlyHosts) && meta.onlyHosts.length
+            ? { onlyHosts: meta.onlyHosts.map((h) => safeText(h, 253) ?? "?") }
             : {}),
           ...(safeText(meta.group, 80) ? { group: safeText(meta.group, 80) } : {}),
           ...(safeText(meta.project, 300) ? { project: safeText(meta.project, 300) } : {}),
@@ -204,9 +209,17 @@ export abstract class VaultValues extends VaultCore {
       if (meta.onlyIn.length) next.onlyIn = [...new Set(meta.onlyIn.map((p) => p.trim()))];
       else delete next.onlyIn;
     }
+    if (meta.onlyHosts !== undefined) {
+      for (const h of meta.onlyHosts) assertOnlyHostPattern(h);
+      if (meta.onlyHosts.length) next.onlyHosts = [...new Set(meta.onlyHosts.map((h) => h.trim().toLowerCase()))];
+      else delete next.onlyHosts;
+    }
     next.createdAt ??= new Date().toISOString();
     this.data.meta[env] = next;
-    if (this.data.scheme === SCHEME_V4 && (meta.onlyIn !== undefined || meta.project !== undefined)) {
+    if (
+      this.data.scheme === SCHEME_V4 &&
+      (meta.onlyIn !== undefined || meta.project !== undefined || meta.onlyHosts !== undefined)
+    ) {
       this.structural = true;
       if (id) this.opener = id;
     }

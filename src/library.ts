@@ -386,6 +386,12 @@ export interface Composed {
    * see confirmedLinks().
    */
   unconfirmed: string[];
+  /**
+   * Per-key API host allowlists derived from each winning set's `onlyHosts`.
+   * Enforced by `prepare()` in `hush request` and `hush_request` before any
+   * approval prompt or network bytes leave the machine.
+   */
+  hostBounds?: Record<string, string[]>;
 }
 
 // ---------------------------------------------------------- confirmations
@@ -449,6 +455,7 @@ export function composeSets(
   opts: { onlyExtra?: boolean } = {},
 ): Composed {
   const secrets: Record<string, string> = {};
+  const hostBounds: Record<string, string[]> = {};
   const layers: string[] = [];
   const missing: string[] = [];
   const unreadable: string[] = [];
@@ -456,6 +463,15 @@ export function composeSets(
   const unconfirmed: string[] = [];
   const place = placeOf(hushDir);
   const confirmed = confirmedLinks(hushDir);
+
+  const applyLayer = (vault: Vault, setName: string, values: Record<string, string>): void => {
+    const hosts = vault.envMeta(setName).onlyHosts;
+    for (const [k, val] of Object.entries(values)) {
+      secrets[k] = val;
+      if (hosts?.length) hostBounds[k] = hosts;
+      else delete hostBounds[k];
+    }
+  };
 
   const library = openGlobal();
   /**
@@ -529,7 +545,7 @@ export function composeSets(
       if (!confirmedHere(name)) continue;
       for (const set of members) {
         if (!fitsHere(library!, set, "")) continue;
-        Object.assign(secrets, library!.materialize(id, set));
+        applyLayer(library!, set, library!.materialize(id, set));
         layers.push(`${globalVaultName()}:${set}`);
       }
       continue;
@@ -544,14 +560,14 @@ export function composeSets(
         continue;
       }
       if (!confirmedHere(name) || !fitsHere(library, setName, name)) continue;
-      secrets[pick.key] = library.get(id, setName, pick.key);
+      applyLayer(library, setName, { [pick.key]: library.get(id, setName, pick.key) });
       layers.push(`${globalVaultName()}:${pick.set === LIBRARY_DEFAULT ? "default" : pick.set}#${pick.key}`);
       continue;
     }
     if (name === "default") {
       // Only this project's own default. The library's is opt-in, below.
       if (projectOwn?.hasSet("default") && allowed("default") && fitsHere(projectOwn, "default", "default")) {
-        Object.assign(secrets, projectOwn.materialize(id, "default"));
+        applyLayer(projectOwn, "default", projectOwn.materialize(id, "default"));
         layers.push("default");
       }
       continue;
@@ -563,7 +579,7 @@ export function composeSets(
         if (!confirmedHere(LIBRARY_DEFAULT)) continue;
         if (!fitsHere(library, "default", LIBRARY_DEFAULT)) continue;
         if (library.sets().some((s) => s.name === "default" && s.keys.length)) {
-          Object.assign(secrets, library.materialize(id, "default"));
+          applyLayer(library, "default", library.materialize(id, "default"));
           layers.push(`${globalVaultName()}:default`);
         }
       } else {
@@ -573,11 +589,11 @@ export function composeSets(
     }
     if (projectOwn?.hasSet(name)) {
       if (!allowed(name) || !fitsHere(projectOwn, name, name)) continue;
-      Object.assign(secrets, projectOwn.materialize(id, name));
+      applyLayer(projectOwn, name, projectOwn.materialize(id, name));
       layers.push(name);
     } else if (library?.hasSet(name)) {
       if (!confirmedHere(name) || !fitsHere(library, name, name)) continue;
-      Object.assign(secrets, library.materialize(id, name));
+      applyLayer(library, name, library.materialize(id, name));
       layers.push(`${globalVaultName()}:${name}`);
     } else if (typed.has(name)) {
       // Plain names, because that is what `--use` accepts — a "main:work-fal"
@@ -593,7 +609,7 @@ export function composeSets(
     }
   }
 
-  return { secrets, layers, missing, unreadable, blocked, unconfirmed };
+  return { secrets, layers, missing, unreadable, blocked, unconfirmed, ...(Object.keys(hostBounds).length ? { hostBounds } : {}) };
 }
 
 // ---------------------------------------------------------- project files
@@ -727,6 +743,8 @@ export interface LibrarySet {
   source?: string;
   /** Folders it may be used in; absent means anywhere. */
   onlyIn?: string[];
+  /** API hosts this set's secrets may be sent to; absent means any host policy allows. */
+  onlyHosts?: string[];
   /** The group it is filed under, if any. */
   group?: string;
   /** The project it belongs to, when it is kept only there: not one of your global keys. */

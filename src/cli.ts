@@ -39,6 +39,7 @@ import { cmdMerge, cmdMergeDriver } from "./commands/merge.ts";
 import { cmdCi } from "./commands/ci.ts";
 import { cmdExposed } from "./commands/exposed.ts";
 import { cmdApprovals, cmdRelay } from "./commands/approvals.ts";
+import { cmdDevices } from "./commands/devices.ts";
 import { cmdServe } from "./commands/serve.ts";
 import { cmdLease } from "./commands/lease.ts";
 import { cmdTailnet } from "./commands/tailnet.ts";
@@ -107,6 +108,7 @@ const COMMANDS: Record<string, (a: Args) => Promise<void>> = {
   ci: cmdCi,
   exposed: cmdExposed,
   approvals: cmdApprovals,
+  devices: cmdDevices,
   relay: cmdRelay,
   serve: cmdServe,
   lease: cmdLease,

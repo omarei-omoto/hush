@@ -53,14 +53,20 @@ export function headerOf(data: VaultFile): unknown {
     setKeys[env] = { generation: k.generation, commit: k.commit, members: Object.keys(k.wraps).sort() };
   }
   if (data.scheme === SCHEME_V4) {
-    // hush/v4 signs set folder restrictions (`onlyIn` and `project`) so a
-    // repository commit cannot quietly widen where a set may be injected.
-    const restrictions: Record<string, { onlyIn?: string[]; project?: string }> = {};
+    // hush/v4 signs set folder & API-host restrictions (`onlyIn`, `project`,
+    // `onlyHosts`) so a repository commit cannot quietly widen where a set may
+    // be injected or which API hosts a secret may be sent to.
+    const restrictions: Record<string, { onlyIn?: string[]; project?: string; onlyHosts?: string[] }> = {};
     for (const [env, m] of Object.entries(data.meta ?? {})) {
       const onlyIn = Array.isArray(m.onlyIn) && m.onlyIn.length ? [...m.onlyIn].sort() : undefined;
       const project = typeof m.project === "string" && m.project ? m.project : undefined;
-      if (onlyIn || project) {
-        restrictions[env] = { ...(onlyIn ? { onlyIn } : {}), ...(project ? { project } : {}) };
+      const onlyHosts = Array.isArray(m.onlyHosts) && m.onlyHosts.length ? [...m.onlyHosts].sort() : undefined;
+      if (onlyIn || project || onlyHosts) {
+        restrictions[env] = {
+          ...(onlyIn ? { onlyIn } : {}),
+          ...(project ? { project } : {}),
+          ...(onlyHosts ? { onlyHosts } : {}),
+        };
       }
     }
     return {

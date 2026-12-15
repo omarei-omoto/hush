@@ -539,5 +539,19 @@ dialog::backdrop{backdrop-filter:blur(4px)}
   .sug .stext{flex:1 1 calc(100% - 30px)}
   .sug .btn{margin-left:26px}
 }
+.devhero.unlocked{border-color:var(--ok);background:linear-gradient(180deg,var(--ok-bg),var(--surface) 64%)}
+.devpair-card{margin-top:14px}
+.devpair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.devcol{display:flex;flex-direction:column;gap:8px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.devcol h3{margin:0;font-size:14px;font-weight:650}
+.devcol p{margin:0;font-size:12.5px}
+.devcol .cmd{max-width:100%;overflow:hidden}
+.devcol .cmd code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;max-width:100%}
+.qrwrap{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap;margin-top:4px}
+.qrimg{width:148px;height:148px;border-radius:8px;border:1px solid var(--line);background:#fff;flex:0 0 auto;image-rendering:pixelated}
+.qrside{flex:1 1 160px;min-width:0}
+@media (max-width:860px){
+  .devpair{grid-template-columns:1fr}
+}
 </style></head><body>
 `;

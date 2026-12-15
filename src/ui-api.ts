@@ -29,6 +29,22 @@ import { type UiCtx, forgetOnboarding, hubState, openProjectVault, projectVault,
 import { setSkip, setupState } from "./setup.ts";
 import { parseJson } from "./json.ts";
 import { writeRepoFile } from "./vault-files.ts";
+import {
+  DEFAULT_MESH_PORT,
+  DEFAULT_UNLOCK_TTL_SECONDS,
+  DeviceMeshServer,
+  MAX_UNLOCK_TTL_SECONDS,
+  devicesOverview,
+  joinDeviceMesh,
+  loadTrustedDevices,
+  lockMeshDevices,
+  revokeDevice,
+  setMeshNotifyUrl,
+  setRequireRemoteUnlock,
+  syncWithDevices,
+  triggerBackgroundMeshSync,
+  unlockMeshDevices,
+} from "./devices.ts";
 
 /**
  * Never let a repo-supplied symlink redirect a write hush performs.
@@ -198,6 +214,33 @@ function dropStages(ids: unknown): number {
   return n;
 }
 
+/** Optional live LAN/Tailnet device mesh server started on demand from the Devices tab. */
+let uiMeshServer: DeviceMeshServer | null = null;
+
+async function ensureUiMeshServer(allowLan = false): Promise<DeviceMeshServer> {
+  if (uiMeshServer && (!allowLan || !uiMeshServer.tailnetOnly)) return uiMeshServer;
+  if (uiMeshServer) await stopUiMeshServer();
+  const candidate = new DeviceMeshServer({ port: DEFAULT_MESH_PORT, allowLan });
+  try {
+    await candidate.listen();
+    uiMeshServer = candidate;
+    return uiMeshServer;
+  } catch (err) {
+    await candidate.close().catch(() => {});
+    if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
+    const fallback = new DeviceMeshServer({ port: 0, allowLan });
+    await fallback.listen();
+    uiMeshServer = fallback;
+    return uiMeshServer;
+  }
+}
+
+export async function stopUiMeshServer(): Promise<void> {
+  const srv = uiMeshServer;
+  uiMeshServer = null;
+  if (srv) await srv.close().catch(() => {});
+}
+
 export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerResponse, path: string, startedRoot: string = ctx.root) {
   // Throws a 400-shaped message naming the folder's state rather than
   // crashing on Vault.open() of a project vault that does not exist yet.
@@ -211,6 +254,11 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
   // Every project hush knows, with how many keys each gets (projects.ts).
   if (path === "/api/hub" && req.method === "GET") {
     return json(res, 200, hubState(startedRoot));
+  }
+
+  // Global trusted devices, paired phone passkeys, and cross-device unlock state.
+  if (path === "/api/devices" && req.method === "GET") {
+    return json(res, 200, await devicesOverview(uiMeshServer));
   }
 
   const body = await readBody(req);
@@ -577,6 +625,7 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
         audit(ctx.hushDir, { actor: "ui", action: "set", scope, key, where });
       }
       v.save();
+      if (inLibrary) triggerBackgroundMeshSync();
       return json(res, 200, { ...state(ctx), ...(vaultCreated ? { vaultCreated: true } : {}) });
     }
 
@@ -594,7 +643,7 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
      * set's name is bound into every value's AAD, so the values are re-sealed.
      */
     case "/api/env": {
-      const { action, where, name, label, description, whenToUse, onlyIn, service } = body;
+      const { action, where, name, label, description, whenToUse, onlyIn, onlyHosts, service } = body;
       const inLibrary = where !== "project";
       const id = requireIdentity();
 
@@ -632,13 +681,19 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
         }
         const place = placeOf(ctx.hushDir);
         v.ensureEnvExists(slug);
-        v.describeEnv(slug, {
-          label: spelling,
-          description: typeof description === "string" ? description : undefined,
-          whenToUse: typeof whenToUse === "string" ? whenToUse : undefined,
-          ...(own ? { project: place, onlyIn: [place] } : {}),
-        });
+        v.describeEnv(
+          slug,
+          {
+            label: spelling,
+            description: typeof description === "string" ? description : undefined,
+            whenToUse: typeof whenToUse === "string" ? whenToUse : undefined,
+            ...(own ? { project: place, onlyIn: [place] } : {}),
+            ...(Array.isArray(onlyHosts) ? { onlyHosts: onlyHosts.map(String).map((h) => h.trim()).filter(Boolean) } : {}),
+          },
+          id,
+        );
         v.save();
+        if (inLibrary) triggerBackgroundMeshSync();
         audit(ctx.hushDir, { actor: "ui", action: "env.create", where, name: slug });
         // "for a service…" only hints at which variables to prompt for — it
         // never stores a value itself, so a known service still goes through
@@ -671,15 +726,21 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
       }
 
       if (action === "describe") {
-        v.describeEnv(String(name), {
-          ...(typeof label === "string" ? { label } : {}),
-          ...(typeof description === "string" ? { description } : {}),
-          ...(typeof whenToUse === "string" ? { whenToUse } : {}),
-          // The folders the set may be used in; an empty list means anywhere.
-          // Each pattern is checked by describeEnv, and a bad one is a 400.
-          ...(Array.isArray(onlyIn) ? { onlyIn: onlyIn.map(String).map((p) => p.trim()).filter(Boolean) } : {}),
-        });
+        v.describeEnv(
+          String(name),
+          {
+            ...(typeof label === "string" ? { label } : {}),
+            ...(typeof description === "string" ? { description } : {}),
+            ...(typeof whenToUse === "string" ? { whenToUse } : {}),
+            // The folders the set may be used in; an empty list means anywhere.
+            // Each pattern is checked by describeEnv, and a bad one is a 400.
+            ...(Array.isArray(onlyIn) ? { onlyIn: onlyIn.map(String).map((p) => p.trim()).filter(Boolean) } : {}),
+            ...(Array.isArray(onlyHosts) ? { onlyHosts: onlyHosts.map(String).map((h) => h.trim()).filter(Boolean) } : {}),
+          },
+          id,
+        );
         v.save();
+        if (inLibrary) triggerBackgroundMeshSync();
         audit(ctx.hushDir, { actor: "ui", action: "env.describe", where, name });
         return json(res, 200, state(ctx));
       }
@@ -688,6 +749,7 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
         const keys = Object.keys(v.data.envs[String(name)] ?? {});
         v.removeSet(id, String(name));
         v.save();
+        if (inLibrary) triggerBackgroundMeshSync();
         if (inLibrary) {
           saveLinks(ctx.hushDir, loadLinks(ctx.hushDir).filter((l) => l !== String(name)));
         }
@@ -765,6 +827,7 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
       }
       v.moveSecret(id, String(key), String(from), String(to));
       v.save();
+      if (inLibrary) triggerBackgroundMeshSync();
       audit(ctx.hushDir, { actor: "ui", action: "move", where, key, from, to });
       return json(res, 200, state(ctx));
     }
@@ -917,7 +980,10 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
         }
       }
 
-      if (imported.length) v.save();
+      if (imported.length) {
+        v.save();
+        if (intoLibrary) triggerBackgroundMeshSync();
+      }
       for (const batch of batches) stages.delete(String(batch.stageId));
       audit(ctx.hushDir, {
         actor: "ui",
@@ -994,6 +1060,47 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
 
     case "/api/team": {
       const { action, name, pk } = body;
+      if (action === "add-devices") {
+        const { vault: v, created: vaultCreated } = projectVault(ctx, id);
+        const missing = loadTrustedDevices().filter((d) => !Object.values(v.data.recipients).some((r) => r.pk === d.pk));
+        if (!missing.length) {
+          return json(res, 200, { ...state(ctx), notice: "All trusted computers already have access to this project.", ...(vaultCreated ? { vaultCreated: true } : {}) });
+        }
+        const teamPolicy = loadPolicy(ctx.hushDir);
+        if (teamPolicy.requireApproval.includes("add") || teamPolicy.requireApproval.includes("reveal")) {
+          const ap = await requestApproval(ctx.hushDir, {
+            action: "add",
+            summary: `Add ${missing.length} trusted computer(s) to this project's vault`,
+            detail: missing.map((d) => `Device:  ${d.name} (${d.scope})`),
+            scope: `team:add-devices:${missing.map((d) => d.id).join(",")}`,
+            ttlSeconds: 0,
+            timeoutMs: Math.max(1, teamPolicy.approvalTimeoutSeconds) * 1000,
+            biometry: teamPolicy.biometry,
+            sessionGrant: false,
+            noCache: true,
+          });
+          audit(ctx.hushDir, { actor: "ui", action: "approval", on: "team.add-devices", decision: ap.decision, via: ap.via });
+          if (ap.decision === "deny" || ap.decision === "timeout") {
+            return json(res, 403, { error: ap.note ?? `Not approved (${ap.decision}).` });
+          }
+        }
+        const added: string[] = [];
+        for (const d of missing) {
+          const base = d.name.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 40) || "device";
+          let recName = base;
+          let i = 2;
+          while (Object.values(v.data.recipients).some((r) => r.name === recName)) recName = `${base}-${i++}`;
+          v.addRecipient(id, recName, d.pk, "admin", { spk: d.spk });
+          added.push(recName);
+        }
+        v.save();
+        audit(ctx.hushDir, { actor: "ui", action: "team.add-devices", added });
+        return json(res, 200, {
+          ...state(ctx),
+          notice: `Added ${added.join(", ")} — commit .hush/vault.json so your other machines can decrypt it.`,
+          ...(vaultCreated ? { vaultCreated: true } : {}),
+        });
+      }
       if (typeof name !== "string" || (action !== "remove" && typeof pk !== "string")) {
         return json(res, 400, { error: "name and pk must be text" });
       }
@@ -1192,6 +1299,141 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
         ...(approvalTtlSeconds === undefined ? {} : { approvalTtlSeconds }),
       });
       return json(res, 200, state(ctx));
+    }
+
+    /** Trusted devices mesh: pair computers/phones, sync global keys, and unlock/lock across LAN/Tailnet. */
+    case "/api/devices": {
+      const action = typeof body.action === "string" ? body.action : "";
+
+      if (action === "pair-start") {
+        const srv = await ensureUiMeshServer(Boolean(body.allowLan));
+        srv.startPairing({ ttlMs: 300_000 });
+        return json(res, 200, await devicesOverview(uiMeshServer));
+      }
+
+      if (action === "pair-stop") {
+        uiMeshServer?.stopPairing();
+        return json(res, 200, await devicesOverview(uiMeshServer));
+      }
+
+      if (action === "notify") {
+        const raw = body.notifyUrl === null || body.notifyUrl === "" ? null : typeof body.notifyUrl === "string" ? body.notifyUrl : undefined;
+        if (raw === undefined) return json(res, 400, { error: "notifyUrl must be an https:// URL or empty to clear" });
+        try {
+          setMeshNotifyUrl(raw);
+        } catch (e) {
+          return json(res, 400, { error: (e as Error).message });
+        }
+        return json(res, 200, await devicesOverview(uiMeshServer));
+      }
+
+      if (action === "settings") {
+        if (typeof body.requireRemoteUnlock !== "boolean") {
+          return json(res, 400, { error: "requireRemoteUnlock must be a boolean" });
+        }
+        setRequireRemoteUnlock(body.requireRemoteUnlock);
+        return json(res, 200, await devicesOverview(uiMeshServer));
+      }
+
+      if (action === "join") {
+        if (typeof body.code !== "string" || !body.code.trim()) {
+          return json(res, 400, { error: "paste a pairing code starting with hushdev1:" });
+        }
+        const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : undefined;
+        const joined = await joinDeviceMesh(body.code.trim(), { ...(name ? { name } : {}) });
+        audit(ctx.hushDir, { actor: "ui", action: "devices.join", host: joined.hostName, addedKeys: joined.addedKeys });
+        return json(res, 200, {
+          ...(await devicesOverview(uiMeshServer)),
+          joined: { hostName: joined.hostName, scope: joined.scope, addedKeys: joined.addedKeys, unlocked: joined.unlocked },
+          state: state(ctx),
+        });
+      }
+
+      if (action === "sync") {
+        const device = typeof body.device === "string" && body.device.trim() ? body.device.trim() : undefined;
+        const sync = await syncWithDevices({ ...(device ? { device } : {}) });
+        audit(ctx.hushDir, {
+          actor: "ui",
+          action: "devices.sync",
+          synced: sync.synced,
+          addedKeys: sync.addedKeys,
+          updatedKeys: sync.updatedKeys,
+        });
+        return json(res, 200, {
+          ...(await devicesOverview(uiMeshServer)),
+          sync,
+          state: state(ctx),
+        });
+      }
+
+      if (action === "unlock") {
+        const ttl = body.ttlSeconds === undefined ? DEFAULT_UNLOCK_TTL_SECONDS : Number(body.ttlSeconds);
+        if (!Number.isInteger(ttl) || ttl < 60 || ttl > MAX_UNLOCK_TTL_SECONDS) {
+          return json(res, 400, { error: `ttlSeconds must be an integer between 60 and ${MAX_UNLOCK_TTL_SECONDS}` });
+        }
+        const unlocked = await unlockMeshDevices({ ttlSeconds: ttl });
+        if (!unlocked.ok) return json(res, 403, { error: unlocked.reason });
+        audit(ctx.hushDir, {
+          actor: "ui",
+          action: "devices.unlock",
+          via: unlocked.grant.via,
+          by: unlocked.grant.issuedBy,
+          notified: unlocked.notified,
+        });
+        return json(res, 200, {
+          ...(await devicesOverview(uiMeshServer)),
+          notified: unlocked.notified,
+        });
+      }
+
+      if (action === "lock") {
+        const locked = await lockMeshDevices();
+        audit(ctx.hushDir, { actor: "ui", action: "devices.lock", notified: locked.notified });
+        return json(res, 200, {
+          ...(await devicesOverview(uiMeshServer)),
+          notified: locked.notified,
+        });
+      }
+
+      if (action === "remove") {
+        const target = typeof body.id === "string" ? body.id.trim() : "";
+        const kind = body.kind === "computer" || body.kind === "passkey" ? body.kind : undefined;
+        if (!target) return json(res, 400, { error: "id or device name is required" });
+
+        const devPolicy = loadPolicy(ctx.hushDir);
+        if (devPolicy.requireApproval.includes("add") || devPolicy.requireApproval.includes("reveal")) {
+          const ap = await requestApproval(ctx.hushDir, {
+            action: "add",
+            summary: `Remove trusted device "${target}"`,
+            detail: [`Kind:  ${kind ?? "device"}`, "Removes trust and re-keys your global library vault if it was a computer."],
+            scope: `devices:rm:${target}`,
+            ttlSeconds: 0,
+            timeoutMs: Math.max(1, devPolicy.approvalTimeoutSeconds) * 1000,
+            biometry: devPolicy.biometry,
+            sessionGrant: false,
+            noCache: true,
+          });
+          audit(ctx.hushDir, { actor: "ui", action: "approval", on: "devices.remove", name: target, decision: ap.decision, via: ap.via });
+          if (ap.decision === "deny" || ap.decision === "timeout") {
+            return json(res, 403, { error: ap.note ?? `Not approved (${ap.decision}).` });
+          }
+        }
+        const removed = await revokeDevice(target, kind);
+        audit(ctx.hushDir, {
+          actor: "ui",
+          action: "devices.remove",
+          name: removed.removed,
+          kind: removed.kind,
+          reEncrypted: removed.reEncrypted,
+        });
+        return json(res, 200, {
+          ...(await devicesOverview(uiMeshServer)),
+          removed,
+          state: state(ctx),
+        });
+      }
+
+      return json(res, 400, { error: "action must be pair-start, pair-stop, join, sync, unlock, lock, notify, settings, or remove" });
     }
 
     /** The Activity section: the last 100 lines of the local access log, newest first. */

@@ -22,7 +22,7 @@ const NPM = "https://www.npmjs.com/package/@omarei/hush";
 const version = pkg.version.split(".").slice(0, 2).join(".");
 const title = "hush — secrets your AI agent can use but never read";
 const description =
-  "Envelope-encrypted, zero-dependency, git-committed team secrets with blind MCP tools for Claude Code, Cursor & Codex, post-quantum hush/v4 (X-Wing), and phone passkey approvals.";
+  "Envelope-encrypted, zero-dependency, git-committed team secrets with blind MCP tools, signed API host pinning, post-quantum hush/v4 (X-Wing), and trusted devices biometric unlock.";
 // The marks as inline SVG in currentColor, so they follow the theme; the label is on the link.
 const quiet = (svg: string) => svg.replace(' role="img" aria-label="hush"', ' aria-hidden="true" class="h-full w-auto"');
 
@@ -86,7 +86,8 @@ const jsonLd = {
         "Git-committed AES-256-GCM envelope-encrypted vaults (.hush/vault.json)",
         "Post-quantum hybrid hush/v4 (IETF X-Wing: ML-KEM-768 + X25519) verified against OpenSSL 3.6",
         "Blind MCP server for Claude Code, Cursor, Codex, Windsurf, Gemini CLI, VS Code, Zed, and Cline",
-        "Pre-execution approvals via Touch ID, Windows Hello, native dialogs, and zero-app WebAuthn phone passkeys (UV=1)",
+        "Signed per-set API host allowlisting (--only-hosts) blocking AI prompt-injection secret exfiltration before approval",
+        "Global Trusted Devices mesh: peer-to-peer encrypted library sync and bio-auth once to unlock across Tailnet or LAN (zero-app iPhone/Android passkeys, Touch ID, Windows Hello)",
         "Non-extractable macOS Secure Enclave (CryptoKit) and age hardware plugin keys (YubiKey / TPM)",
         "Stdin-only secret push to 14 hosting providers (Cloudflare, Vercel, Fly.io, Railway, GitHub Actions, GitLab CI, GCP, and more)",
         "Readable git vault diff driver, key-by-key merge driver, pre-commit guard, .env.schema generator, and 5-shell completions",

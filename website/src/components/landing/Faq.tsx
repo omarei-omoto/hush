@@ -25,8 +25,12 @@ export const FAQ_ITEMS: FaqItem[] = [
     a: "Git history is permanent, so classical-only vaults are vulnerable to harvest-now, decrypt-later quantum attacks. Running hush init --pq or hush secure --pq upgrades a vault to hush/v4 using IETF X-Wing hybrid encryption (NIST FIPS 203 ML-KEM-768 combined with X25519) in pure zero-dependency TypeScript cross-checked against OpenSSL 3.6, while refusing v4-to-v3 downgrades.",
   },
   {
-    q: "How do zero-app phone and cross-Mac approvals work?",
-    a: "Run hush approvals pair --phone and scan the QR code in Safari or Chrome on an iPhone (Face ID), Android phone (Fingerprint), or another Mac (Touch ID) over Tailscale. No native mobile app or cloud relay is required: every approval is verified on your machine via WebAuthn P-256 ES256 with UP=1 and UV=1 bound to the exact command, sets, verification code, decision, and single-use nonce.",
+    q: "How do trusted devices, multi-PC sync, and phone passkey unlock work?",
+    a: "Open hush ui → Devices (or run hush devices pair) to pair your Mac, Linux/Windows PC, and iPhone/Android passkey. Pairing uses a zero-knowledge HMAC handshake with a 6-digit safety code and auto-syncs your encrypted global library over Tailnet (Tailnet-only binding with StableID verification) or E2E-encrypted LAN. Bio-auth once with Touch ID, Windows Hello, or your phone's fingerprint (WebAuthn UV=1) to unlock all added computers for 15–60 minutes, while plaintext reveals still ask fresh and Lock all revokes immediately.",
+  },
+  {
+    q: "How does hush stop prompt injection from exfiltrating an API key through hush_request?",
+    a: "Pin any secret set to its official API hosts with hush env describe stripe --only-hosts api.stripe.com (or one click in hush ui using built-in provider suggestions). On hush/v4 vaults, onlyHosts is signed by an admin's Ed25519 key alongside folder restrictions, and hush_request refuses any mismatched destination before an approval dialog opens or a single byte leaves your machine.",
   },
   {
     q: "What happens when a teammate or CI runner is removed?",

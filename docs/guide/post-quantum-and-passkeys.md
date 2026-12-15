@@ -54,3 +54,27 @@ hush approvals listen --web --install
 ```
 
 When running a **Tailnet broker** (`hush serve --tailnet --sets …`) with Tailscale HTTPS certificates enabled, `/approve` is mounted automatically on the broker's HTTPS endpoint for admitted tailnet peers — while `/mcp` and `/lease` continue to block browser `Origin` headers. See [hush on a tailnet](../TAILNET.md).
+
+## Global trusted devices (sync & bio-auth once across LAN or Tailnet)
+
+If you work across multiple computers (for example, a MacBook with Touch ID plus a Linux or Windows desktop) and want one global list of trusted devices:
+
+- **Manage everything in `hush ui` → Devices** (or from the CLI via `hush devices`).
+- **One-step computer pairing & encrypted library sync:** Click **Add device** (or run `hush devices pair`) on one computer, then **Join with code** (or `hush devices join <hushdev1:…>`) on the other. Pairing uses a zero-knowledge HMAC-SHA256 handshake (the pairing secret never crosses the wire), Ed25519 proof-of-possession, a matching 6-digit safety code, and explicit host approval. When Tailscale is running, the server binds strictly to the Tailnet WireGuard interface and pins your peer's immutable `tailscale whois` StableID; over plain LAN Wi-Fi, payloads are sealed end-to-end with ephemeral X25519 + AES-256-GCM so even key names stay hidden. Global key edits auto-sync in the background, and in `hush ui → Team` you can add your trusted computers to any project repo in one click.
+- **Bio-auth once to unlock your added devices:** Click **Unlock devices** (or `hush devices unlock --for 15m`) on any trusted Mac (Touch ID), Windows PC (Windows Hello), or paired Android/iPhone passkey (`UV=1`). hush mints a short-lived (max 1 hour) Ed25519-signed unlock grant that lets your other trusted devices on the same LAN or Tailnet run commands and API calls (`run` / `request`) seamlessly. Plaintext reveals (`hush get`, `hush export`, UI Reveal) and membership changes still ask fresh, headless machines can enable **Require remote unlock** (`hush devices policy --remote-unlock on`), and **Lock all** (`hush devices lock`) revokes the grant immediately across your mesh.
+
+```bash
+# Pair another computer or scan a QR code for Android/iPhone passkeys (also in `hush ui` → Devices)
+hush devices pair
+hush devices pair --phone
+
+# On the second computer
+hush devices join hushdev1:...
+
+# Bio-auth once to unlock all added devices on the same LAN/Tailnet (or lock immediately)
+hush devices unlock --for 15m
+hush devices lock
+
+# Keep encrypted library sync & cross-device unlock running in the background
+hush devices serve --install
+```

@@ -18,8 +18,9 @@ import { Vault, ValidationError } from "./vault.ts";
 import { librarySets, openGlobal, usedSets, globalVaultName, globalVaultExists, namedVaults, ensureProjectVault, suggestSets, LIBRARY_DEFAULT, linkNameFor, placeOf, allowedAt, parseKeyLink, parseGroupLink, libraryGroups, setsInGroup, sameFolder } from "./library.ts";
 import { requireIdentity, publicKeyOf, hushHome, type ResolvedIdentity } from "./identity.ts";
 import { isStale, pushesFor } from "./push.ts";
+import { loadTrustedDevices } from "./devices.ts";
 import { hostById } from "./hosts.ts";
-import { CATALOG } from "./services.ts";
+import { CATALOG, suggestedHostsForSet } from "./services.ts";
 import { preview } from "./redact.ts";
 import { isTrustError } from "./integrity.ts";
 
@@ -293,6 +294,8 @@ export function state(ctx: UiCtx) {
         whenToUse: s.whenToUse ?? "",
         source: s.source ?? "",
         onlyIn: s.onlyIn ?? [],
+        onlyHosts: s.onlyHosts ?? [],
+        suggestedHosts: suggestedHostsForSet(s.name, s.keys),
         usableHere: usableHere(s.onlyIn),
         keys: s.keys,
         secrets: describe(vault, s.name),
@@ -323,6 +326,8 @@ export function state(ctx: UiCtx) {
     whenToUse: s.whenToUse ?? "",
     source: s.source ?? "",
     onlyIn: s.onlyIn ?? [],
+    onlyHosts: s.onlyHosts ?? [],
+    suggestedHosts: suggestedHostsForSet(s.name, s.keys),
     usableHere: usableHere(s.onlyIn),
     keys: s.keys,
     group: s.group ?? "",
@@ -464,6 +469,9 @@ export function state(ctx: UiCtx) {
           ci: m.ci === true,
         }))
       : [],
+    missingDevices: loadTrustedDevices()
+      .filter((d) => !vault || !Object.values(vault.data.recipients).some((r) => r.pk === d.pk))
+      .map((d) => ({ id: d.id, name: d.name, scope: d.scope })),
   };
 }
 

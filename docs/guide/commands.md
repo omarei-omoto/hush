@@ -40,6 +40,7 @@ sets          — a set you name, describe and reuse
   hush env rename <name> <new name>    re-seals every value under the new name
   hush env describe <name> [--description <t>] [--when <t>]
   hush env describe <name> --only-in "~/code/modio-*"   usable only in those folders (--anywhere undoes it)
+  hush env describe <name> --only-hosts api.stripe.com  pin hush request/hush_request to those API hosts (--any-host undoes it)
   hush env move <KEY>… --to <set>      carve one big pile into named sets
   hush env global <set> [--group <g>]  one of this project's own sets becomes a global key
   hush env global <KEY> --from <set> --to <global set>   just one key of it
@@ -73,6 +74,8 @@ hardening
   hush secure approval --off    stop asking in this project, on this machine (asks you first)
   hush biometry [setup|test]    gate approvals behind Touch ID / Windows Hello
   hush age                      use a YubiKey / Secure Enclave / TPM via age
+  hush devices [ls|pair|join|sync|unlock|lock|serve|policy|rm]
+                                trusted devices mesh: pair computers/phones, sync global keys, bio-auth once across LAN/Tailnet
   hush approvals pair --phone   pair an iPhone (Face ID), Android (Fingerprint), or other Mac (Touch ID) passkey
   hush approvals pair --relay <url>   no one at this machine? send its approvals to your laptop
   hush approvals accept <code>  (on the laptop) approve for the machine that showed the code

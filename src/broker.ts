@@ -275,8 +275,24 @@ export function createBroker(o: BrokerOptions): Server {
     const refused = names.filter((n) => !permitted.includes(n));
     if (refused.length) throw new ValidationError(`Not offered to you by this broker: ${refused.join(", ")}. You may use ${permitted.join(", ")}.`);
     const secrets: Record<string, string> = {};
-    for (const n of names) for (const item of vault.list(n)) secrets[item.key] = vault.get(identity, n, item.key);
-    return { secrets, layers: names, missing: [], unreadable: [], blocked: [], unconfirmed: [] };
+    const hostBounds: Record<string, string[]> = {};
+    for (const n of names) {
+      const hosts = vault.envMeta(n).onlyHosts;
+      for (const item of vault.list(n)) {
+        secrets[item.key] = vault.get(identity, n, item.key);
+        if (hosts?.length) hostBounds[item.key] = hosts;
+        else delete hostBounds[item.key];
+      }
+    }
+    return {
+      secrets,
+      layers: names,
+      missing: [],
+      unreadable: [],
+      blocked: [],
+      unconfirmed: [],
+      ...(Object.keys(hostBounds).length ? { hostBounds } : {}),
+    };
   };
 
   const listSets = (permitted: string[]) => {

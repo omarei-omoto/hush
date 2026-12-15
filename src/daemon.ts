@@ -12,6 +12,8 @@ import { writeFileAtomic } from "./vault-files.ts";
 
 export const LAUNCHD_LABEL = "dev.tryhush.approvals";
 export const SYSTEMD_SERVICE = "hush-approvals.service";
+export const DEVICES_LAUNCHD_LABEL = "dev.tryhush.devices";
+export const DEVICES_SYSTEMD_SERVICE = "hush-devices.service";
 
 export interface DaemonSpec {
   /** Absolute path to the executable (`process.execPath`). */
@@ -81,11 +83,11 @@ function systemdQuote(token: string): string {
   return `"${escaped}"`;
 }
 
-export function renderSystemdUnit(spec: DaemonSpec): string {
+export function renderSystemdUnit(spec: DaemonSpec, description = "hush approvals listener"): string {
   const execStart = [spec.program, ...spec.args].map(systemdQuote).join(" ");
   const envLine = spec.envPath ? `Environment=${systemdQuote(`PATH=${spec.envPath}`)}\n` : "";
   return `[Unit]
-Description=hush approvals listener
+Description=${description}
 After=network-online.target
 Wants=network-online.target
 
@@ -184,6 +186,81 @@ export function uninstallApprovalsDaemon(opts: { home?: string; os?: string; dry
     if (!opts.dryRun) {
       try {
         execFileSync("systemctl", ["--user", "disable", "--now", SYSTEMD_SERVICE], { stdio: "ignore", timeout: 10_000 });
+      } catch { /* already disabled */ }
+    }
+    if (!existsSync(unitPath)) return { removed: false, unitPath };
+    unlinkSync(unitPath);
+    if (!opts.dryRun) {
+      try {
+        execFileSync("systemctl", ["--user", "daemon-reload"], { stdio: "ignore", timeout: 10_000 });
+      } catch { /* ignore */ }
+    }
+    return { removed: true, unitPath };
+  }
+  throw new Error(`Background service removal is supported on macOS and Linux, not ${os}.`);
+}
+
+export function installDevicesDaemon(
+  serveArgs: string[],
+  opts: { home?: string; os?: string; dryRun?: boolean } = {},
+): DaemonInstallResult {
+  const os = opts.os ?? platform();
+  const home = opts.home ?? homedir();
+  const inv = resolveHushInvocation(["devices", "serve", ...serveArgs]);
+  const logDir = os === "darwin" ? join(home, "Library", "Logs") : join(home, ".hush", "logs");
+  const logPath = join(logDir, "hush-devices.log");
+  const errPath = join(logDir, "hush-devices.err.log");
+  const spec: DaemonSpec = { program: inv.program, args: inv.args, logPath, errPath, envPath: process.env.PATH };
+
+  if (os === "darwin") {
+    const unitPath = join(home, "Library", "LaunchAgents", `${DEVICES_LAUNCHD_LABEL}.plist`);
+    mkdirSync(dirname(unitPath), { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+    writeFileAtomic(unitPath, renderLaunchdPlist(spec, DEVICES_LAUNCHD_LABEL), 0o644);
+    if (!opts.dryRun) {
+      const domain = `gui/${process.getuid?.() ?? 501}`;
+      try {
+        execFileSync("launchctl", ["bootout", domain, unitPath], { stdio: "ignore", timeout: 10_000 });
+      } catch { /* not loaded yet */ }
+      execFileSync("launchctl", ["bootstrap", domain, unitPath], { stdio: "pipe", timeout: 10_000 });
+    }
+    return { manager: "launchd", unitPath, logPath };
+  }
+
+  if (os === "linux") {
+    const unitPath = join(home, ".config", "systemd", "user", DEVICES_SYSTEMD_SERVICE);
+    mkdirSync(dirname(unitPath), { recursive: true });
+    writeFileAtomic(unitPath, renderSystemdUnit(spec, "hush trusted devices mesh"), 0o644);
+    if (!opts.dryRun) {
+      execFileSync("systemctl", ["--user", "daemon-reload"], { stdio: "pipe", timeout: 10_000 });
+      execFileSync("systemctl", ["--user", "enable", "--now", DEVICES_SYSTEMD_SERVICE], { stdio: "pipe", timeout: 10_000 });
+    }
+    return { manager: "systemd", unitPath, logPath };
+  }
+
+  throw new Error(`Background service installation is supported on macOS (launchd) and Linux (systemd --user), not ${os}.`);
+}
+
+export function uninstallDevicesDaemon(opts: { home?: string; os?: string; dryRun?: boolean } = {}): { removed: boolean; unitPath: string } {
+  const os = opts.os ?? platform();
+  const home = opts.home ?? homedir();
+  if (os === "darwin") {
+    const unitPath = join(home, "Library", "LaunchAgents", `${DEVICES_LAUNCHD_LABEL}.plist`);
+    if (!opts.dryRun) {
+      const domain = `gui/${process.getuid?.() ?? 501}`;
+      try {
+        execFileSync("launchctl", ["bootout", domain, unitPath], { stdio: "ignore", timeout: 10_000 });
+      } catch { /* already unloaded */ }
+    }
+    if (!existsSync(unitPath)) return { removed: false, unitPath };
+    unlinkSync(unitPath);
+    return { removed: true, unitPath };
+  }
+  if (os === "linux") {
+    const unitPath = join(home, ".config", "systemd", "user", DEVICES_SYSTEMD_SERVICE);
+    if (!opts.dryRun) {
+      try {
+        execFileSync("systemctl", ["--user", "disable", "--now", DEVICES_SYSTEMD_SERVICE], { stdio: "ignore", timeout: 10_000 });
       } catch { /* already disabled */ }
     }
     if (!existsSync(unitPath)) return { removed: false, unitPath };

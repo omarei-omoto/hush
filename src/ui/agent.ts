@@ -132,6 +132,11 @@ function describeEvent(e){
     case "share":return ["change","Kept one global copy of "+(e.key||"a key")+" instead of "+(e.sets||"several")];
     case "global.create":return ["change","Created your library"];
     case "global.adopt":return ["change","Switched your library to "+(e.name||"")];
+    case "devices.join":return ["change","Joined trusted device "+(e.host||"")+(e.addedKeys?" ("+plural(Number(e.addedKeys),"key")+" synced)":"")];
+    case "devices.sync":return ["change","Synced global keys with "+(list(e.synced)||"devices")];
+    case "devices.unlock":return ["use","Unlocked trusted devices via "+(e.by||"biometry")];
+    case "devices.lock":return ["other","Locked all trusted devices"];
+    case "devices.remove":return ["change","Removed trusted device "+(e.name||"")];
     case "verify":return ["other","Checked the vault"];
     case "rotate":return ["change","Rotated the vault key"];
     case "list":return ["other","Agent listed the secrets in "+(set||"a set")];

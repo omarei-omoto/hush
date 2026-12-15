@@ -112,22 +112,33 @@ export async function cmdEnv(a: Args): Promise<void> {
       }
       const onlyIn = repeat(a, "only-in");
       if (onlyIn.length && bool(a, "anywhere")) die("--only-in and --anywhere say opposite things; pick one.");
+      const onlyHosts = repeat(a, "only-hosts").flatMap((x) => x.split(",").map((h) => h.trim()).filter(Boolean));
+      if (onlyHosts.length && bool(a, "any-host")) die("--only-hosts and --any-host say opposite things; pick one.");
       const { vault, save, where } = target();
+      const id = onlyIn.length || bool(a, "anywhere") || onlyHosts.length || bool(a, "any-host") ? requireIdentity() : undefined;
       // The name as shown ("FAL MODIO") or as stored ("fal-modio"), the same
       // as --use accepts.
       const name = vault.sets().find((x) => x.label === typedName)?.name ?? resolveSetName(typedName, [vault]);
       // Only what was given: a flag left out keeps its current value.
-      vault.describeEnv(name, {
-        label: str(a, "label"),
-        description: str(a, "description"),
-        whenToUse: str(a, "when"),
-        ...(onlyIn.length ? { onlyIn } : bool(a, "anywhere") ? { onlyIn: [] } : {}),
-      });
+      vault.describeEnv(
+        name,
+        {
+          label: str(a, "label"),
+          description: str(a, "description"),
+          whenToUse: str(a, "when"),
+          ...(onlyIn.length ? { onlyIn } : bool(a, "anywhere") ? { onlyIn: [] } : {}),
+          ...(onlyHosts.length ? { onlyHosts } : bool(a, "any-host") ? { onlyHosts: [] } : {}),
+        },
+        id,
+      );
       save();
       info(`${green("✓")} updated ${bold(name)} in ${where}`);
       const now = vault.envMeta(name).onlyIn;
       if (now?.length) info(dim(`  only usable in ${now.join(", ")} — hush refuses it anywhere else, for people and agents alike`));
       else if (bool(a, "anywhere")) info(dim("  usable in any folder again"));
+      const hostsNow = vault.envMeta(name).onlyHosts;
+      if (hostsNow?.length) info(dim(`  API requests pinned to ${hostsNow.join(", ")} — hush request & hush_request refuse any other host`));
+      else if (bool(a, "any-host")) info(dim("  usable with any API host policy allows again"));
       return;
     }
 

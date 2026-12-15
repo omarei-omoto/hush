@@ -10,7 +10,7 @@
 export const VIEWS = String.raw`
 /* ---------------------------------------------------------------- routes -- */
 
-const SECTIONS=[["home","Home","home"],["library","Global keys","key"],["project","Keys","folder"],["team","Team","team"],["agent","Agent","agent"],["activity","Activity","activity"]];
+const SECTIONS=[["home","Home","home"],["library","Global keys","key"],["devices","Devices","devices"],["project","Keys","folder"],["team","Team","team"],["agent","Agent","agent"],["activity","Activity","activity"]];
 /* A project's tabs: each is about the project on screen. */
 const PROJECT_TABS=["project","team","agent","activity"];
 function route(){
@@ -45,8 +45,11 @@ function renderShell(){
   const cur=route();
   const onProject=PROJECT_TABS.indexOf(cur)>-1;
   const keyCount=globalSets().reduce(function(n,x){return n+x.keys.length},0);
+  const devCount=DEV?((DEV.computers?DEV.computers.length:0)+(DEV.passkeys?DEV.passkeys.length:0)):0;
+  const devExtra=DEV&&DEV.unlock?h("span",{class:"dot ok",title:"Devices unlocked"}):(devCount?h("span",{class:"count",text:String(devCount)}):null);
   nav.append(navLink("home","Home","home"),
     navLink("library","Global keys","key",keyCount?h("span",{class:"count",text:String(keyCount)}):null),
+    navLink("devices","Devices","devices",devExtra),
     // On a phone the bar holds the sections; the project on screen is one of them.
     h("a",{href:"#project",class:"phone","aria-current":onProject?"page":null},icon("folder"),h("span",{text:folderName()})));
   nav.append(h("div",{class:"navhead"},h("span",{text:"Projects"}),

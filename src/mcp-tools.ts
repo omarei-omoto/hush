@@ -118,6 +118,7 @@ interface ListedSet {
   description?: string;
   whenToUse?: string;
   onlyIn?: string[];
+  onlyHosts?: string[];
   keys: string[];
   where: "library" | "project";
   used: boolean;
@@ -145,6 +146,7 @@ function listSets(ctx: Ctx): ListedSet[] {
     description: s.description,
     whenToUse: s.whenToUse,
     onlyIn: s.onlyIn,
+    onlyHosts: s.onlyHosts,
     keys: s.keys,
     where: "project",
     used: used.has(s.name),
@@ -164,6 +166,7 @@ function listSets(ctx: Ctx): ListedSet[] {
       description: s.description,
       whenToUse: s.whenToUse,
       onlyIn: s.project ? undefined : s.onlyIn,
+      onlyHosts: s.onlyHosts,
       keys: s.keys,
       where: "library",
       used: fromLibrary.has(s.name),
@@ -234,7 +237,8 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
             ? `only in: ${s.onlyIn.join(", ")}`
             : `only in: ${s.onlyIn.join(", ")} — NOT usable in this project; hush will refuse it here`
           : null;
-        const notes = [s.description, s.whenToUse ? `when: ${s.whenToUse}` : null, limit].filter(Boolean).join("  —  ");
+        const hosts = s.onlyHosts?.length ? `only hosts: ${s.onlyHosts.join(", ")}` : null;
+        const notes = [s.description, s.whenToUse ? `when: ${s.whenToUse}` : null, limit, hosts].filter(Boolean).join("  —  ");
         return (
           `  ${label}   [${flags}]   keys: ${s.keys.join(", ") || "(none)"}` + (notes ? `\n      ${notes}` : "")
         );
@@ -341,6 +345,7 @@ export async function callTool(name: string, args: any, injected?: Ctx): Promise
         // A model's context is the scarce resource here, so a tool result is
         // capped tighter than the CLI's own default.
         maxBytes: 64 * 1024,
+        ...(resolved.hostBounds ? { hostBounds: resolved.hostBounds } : {}),
       };
 
       // Validate syntax before asking anyone to approve: a request that cannot

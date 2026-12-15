@@ -251,9 +251,11 @@ function render(){
     S.trust.forEach(function(l,i){lines.append(h(i===0?"b":"div",{text:l}))});
     page.append(h("div",{class:"banner warn",role:"alert",style:"margin-bottom:14px"},icon("alert"),lines));
   }
+  if(r!=="devices")stopDevPoll();
   if(r==="home")renderHome(page);
   else if(r==="project")renderProject(page);
   else if(r==="library")renderLibrary(page);
+  else if(r==="devices")renderDevices(page);
   else if(r==="team")renderTeam(page);
   else if(r==="agent")renderAgent(page);
   else renderActivity(page);

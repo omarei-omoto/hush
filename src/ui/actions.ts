@@ -261,11 +261,29 @@ function editSetDialog(where,set){
   const before=(set.onlyIn||[]).join("\n");
   const only=h("textarea",{class:"input",rows:"2",spellcheck:"false",placeholder:"~/code/modio-*"});
   only.value=before;
+  const hostsBefore=(set.onlyHosts||[]).join("\n");
+  const hostsIn=h("textarea",{class:"input mono",rows:"2",spellcheck:"false",placeholder:"api.stripe.com"});
+  hostsIn.value=hostsBefore;
+  const sugg=(set.suggestedHosts||[]);
+  const suggRow=sugg.length
+    ?h("div",{class:"chips",style:"margin-top:6px"},
+      sugg.map(function(sh){
+        return h("button",{type:"button",class:"btn sm",onclick:function(){
+          const cur=hostsIn.value.split(/[\n,]+/).map(function(x){return x.trim().toLowerCase()}).filter(Boolean);
+          if(cur.indexOf(sh)<0){cur.push(sh);hostsIn.value=cur.join("\n")}
+        }},icon("plus"),sh);
+      }))
+    :null;
   dialog({
     title:"Edit "+set.label,submit:"Save",
     body:[field("Name",name,set.name==="default"?"":"Renaming re-seals every value under the new name."),
       field("Description",desc),field("When to use it",when,"Shown to your agent when it picks a set."),
-      field("Only in these folders",only,"One per line. Anywhere else, hush refuses this set — for you and your agent. Blank: any folder. * matches within a folder name, ** across folders.")],
+      field("Only in these folders",only,"One per line. Anywhere else, hush refuses this set — for you and your agent. Blank: any folder. * matches within a folder name, ** across folders."),
+      h("div",{class:"field"},
+        h("span",{text:"Allowed API hosts (prompt-injection guard)"}),
+        hostsIn,
+        h("small",{text:"One host per line (e.g. api.stripe.com or *.fal.run). hush request and hush_request refuse any other destination before prompting. Blank: any host policy allows."}),
+        suggRow)],
     onSubmit:async function(){
       const label=name.value.trim();
       let next=null;
@@ -273,9 +291,12 @@ function editSetDialog(where,set){
       const renamed=next&&next.renamed?next.renamed:set.name;
       const folders=only.value.split("\n").map(function(l){return l.trim()}).filter(Boolean);
       const foldersChanged=folders.join("\n")!==before;
-      if(desc.value!==(set.description||"")||when.value!==(set.whenToUse||"")||foldersChanged){
+      const hosts=hostsIn.value.split(/[\n,]+/).map(function(l){return l.trim().toLowerCase()}).filter(Boolean);
+      const hostsChanged=hosts.join("\n")!==hostsBefore;
+      if(desc.value!==(set.description||"")||when.value!==(set.whenToUse||"")||foldersChanged||hostsChanged){
         const payload={action:"describe",where:where,name:renamed,description:desc.value.trim(),whenToUse:when.value.trim()};
         if(foldersChanged)payload.onlyIn=folders;
+        if(hostsChanged)payload.onlyHosts=hosts;
         next=await api("/api/env",payload);
       }
       await refresh(next);toast("saved");
@@ -536,6 +557,7 @@ function setCard(where,set,ctx){
   const top=h("div",{class:"top"},
     h("div",{class:"title"},h("b",{text:set.label}),badge,
       global&&set.group?h("span",{class:"badge"},icon("folder"),set.group):null,
+      set.onlyHosts&&set.onlyHosts.length?h("span",{class:"badge ok",title:"API requests using keys from this set are pinned to "+set.onlyHosts.join(", ")},icon("lock"),set.onlyHosts.length===1?set.onlyHosts[0]:set.onlyHosts.length+" hosts"):null,
       h("span",{class:"count",text:plural(set.keys.length,"key")})),
     tools);
   const card=h("article",{class:"card set","aria-label":set.label},top);
@@ -544,6 +566,7 @@ function setCard(where,set,ctx){
   if(set.whenToUse)bits.push("Use for: "+set.whenToUse);
   // A set kept for this project carries its folder as its only-in rule; saying so again is noise.
   if(!set.own&&set.onlyIn&&set.onlyIn.length)bits.push("Only in "+set.onlyIn.join(", ")+(set.usableHere===false?" — not usable in this folder":""));
+  if(set.onlyHosts&&set.onlyHosts.length)bits.push("API hosts: "+set.onlyHosts.join(", "));
   if(floor&&!set.description)bits.push("Committed in the repository's vault: everyone on the team gets these.");
   if(bits.length)card.append(h("div",{class:"desc",text:bits.join(" · ")}));
   if(set.secrets&&set.secrets.length){

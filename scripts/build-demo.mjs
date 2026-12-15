@@ -34,11 +34,11 @@ const MIN = 60_000;
 
 /** Every key in the demo. None is a real credential: each says it is a demo. */
 const LIBRARY = [
-  { set: "openai", label: "OpenAI", group: "AI stack", keys: { OPENAI_API_KEY: "sk-proj-hushdemo-not-a-real-key-7Qx2", OPENAI_ORG_ID: "org-hushdemo-4kT9" } },
-  { set: "anthropic", label: "Anthropic", group: "AI stack", keys: { ANTHROPIC_API_KEY: "sk-ant-hushdemo-not-a-real-key-Lw8a" } },
+  { set: "openai", label: "OpenAI", group: "AI stack", onlyHosts: ["api.openai.com"], keys: { OPENAI_API_KEY: "sk-proj-hushdemo-not-a-real-key-7Qx2", OPENAI_ORG_ID: "org-hushdemo-4kT9" } },
+  { set: "anthropic", label: "Anthropic", group: "AI stack", onlyHosts: ["api.anthropic.com"], keys: { ANTHROPIC_API_KEY: "sk-ant-hushdemo-not-a-real-key-Lw8a" } },
   { set: "hugging-face", label: "Hugging Face", group: "AI stack", keys: { HF_TOKEN: "hf_hushdemo_not_a_real_token_3pZ" } },
-  { set: "stripe-test", label: "Stripe (test)", group: "Payments", keys: { STRIPE_SECRET_KEY: "sk_test_hushdemo_not_a_real_key_9fGh", STRIPE_WEBHOOK_SECRET: "whsec_hushdemo_not_a_real_secret_2b" } },
-  { set: "resend", label: "Resend", keys: { RESEND_API_KEY: "re_hushdemo_not_a_real_key_5mNc" } },
+  { set: "stripe-test", label: "Stripe (test)", group: "Payments", onlyHosts: ["api.stripe.com"], keys: { STRIPE_SECRET_KEY: "sk_test_hushdemo-not-a-real-key_9fGh", STRIPE_WEBHOOK_SECRET: "whsec_hushdemo_not_a_real_secret_2b" } },
+  { set: "resend", label: "Resend", onlyHosts: ["api.resend.com"], keys: { RESEND_API_KEY: "re_hushdemo_not_a_real_key_5mNc" } },
   { set: "sentry", label: "Sentry", keys: { SENTRY_DSN: "https://hushdemo@o0.ingest.sentry.io/0", SENTRY_AUTH_TOKEN: "sntrys_hushdemo_not_a_real_token_8" } },
 ];
 
@@ -136,7 +136,7 @@ export async function buildWorld(base, now = Date.now()) {
   const lib = Vault.create(libPath, "global", { name: "alex", pub: me.pub, priv: me.priv });
   for (const s of LIBRARY) {
     for (const [k, v] of Object.entries(s.keys)) lib.set(me, s.set, k, v);
-    lib.describeEnv(s.set, { label: s.label, ...(s.group ? { group: s.group } : {}) });
+    lib.describeEnv(s.set, { label: s.label, ...(s.group ? { group: s.group } : {}), ...(s.onlyHosts ? { onlyHosts: s.onlyHosts } : {}) });
   }
   lib.save();
   writeFileSync(join(home, "policy.json"), JSON.stringify({ requireApproval: ["run", "reveal", "request"] }) + "\n");
@@ -269,6 +269,7 @@ async function record(server, roots) {
     answers[`${method} ${path} ${project}`] = j;
   };
   await ask("GET", "/api/hub", "");
+  await ask("GET", "/api/devices", "");
   for (const project of ["", ...roots]) {
     await ask("GET", "/api/state", project);
     for (const path of ["/api/suggestions", "/api/push-hosts", "/api/audit"]) await ask("POST", path, project);
@@ -374,6 +375,51 @@ function onAMac(answers) {
     if (a?.policy && "biometryAvailable" in a.policy) a.policy.biometryAvailable = true;
     if (typeof a?.platform === "string") a.platform = "darwin";
     for (const s of a?.onboarding?.steps ?? []) if (s.id === "key") s.detail = "on this machine (macOS Keychain)";
+  }
+  // Never leak the build machine's real hostname, LAN IP, or Tailnet into the static website demo.
+  if (answers["GET /api/devices "]) {
+    const nowIso = new Date().toISOString();
+    answers["GET /api/devices "] = {
+      self: {
+        name: "alex-macbook",
+        tailnetDns: "alex-macbook.taildemo.ts.net",
+        tailnetIp: "100.64.0.12",
+        lanIp: "192.168.1.42",
+        scope: "tailnet",
+        tailnetOnly: true,
+        biometryAvailable: true,
+        biometryLabel: "Touch ID",
+        meshUrl: "https://alex-macbook.taildemo.ts.net:8790",
+        serving: false,
+        requireRemoteUnlock: false,
+        notifyUrl: "https://ntfy.sh/alex-hush-demo",
+      },
+      computers: [
+        {
+          id: "demo-linux-box-01",
+          name: "alex-workstation",
+          spk: "hush_spk_demoWorkstationKeyNotReal000000000000",
+          pk: "hush_pk_demoWorkstationPubKeyNotReal000000000",
+          url: "https://alex-workstation.taildemo.ts.net:8790",
+          scope: "tailnet",
+          pairedAt: nowIso,
+          lastSeen: nowIso,
+          lastSync: nowIso,
+        },
+      ],
+      passkeys: [
+        {
+          id: "demo-pixel-passkey",
+          name: "Pixel 9 (Fingerprint)",
+          rpId: "alex-macbook.taildemo.ts.net",
+          origin: "https://alex-macbook.taildemo.ts.net:8790",
+          pairedAt: nowIso,
+          lastUsedAt: nowIso,
+        },
+      ],
+      unlock: null,
+      pairing: null,
+    };
   }
   return answers;
 }

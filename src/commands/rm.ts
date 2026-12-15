@@ -3,6 +3,7 @@
  */
 import { audit } from "../vault.ts";
 import { requireIdentity } from "../identity.ts";
+import { triggerBackgroundMeshSync } from "../devices.ts";
 import { type Args, bool, str } from "../cli/args.ts";
 import { ctxLoose, pickVault } from "../cli/context.ts";
 import { bold, cyan, die, dim, green, info, warn } from "../cli/output.ts";
@@ -47,6 +48,7 @@ export async function cmdRm(a: Args): Promise<void> {
     }
     vault.removeSet(id, name);
     vault.save();
+    if (where === "library") triggerBackgroundMeshSync();
     audit(loose.hushDir, { actor: "cli", action: "rm.set", set: name, where });
     info(`${green("✓")} removed set ${bold(name)}`);
     return;
@@ -72,6 +74,7 @@ export async function cmdRm(a: Args): Promise<void> {
 
   vault.delete(from, name);
   vault.save();
+  if (where === "library") triggerBackgroundMeshSync();
   audit(loose.hushDir, { actor: "cli", action: "delete", env: from, key: name, where });
   info(`${green("✓")} removed ${bold(name)} from ${cyan(from)}`);
   warn("The old value is still in git history. Rotate it upstream if it was ever live.");

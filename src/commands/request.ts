@@ -90,7 +90,7 @@ export async function cmdRequest(a: Args): Promise<void> {
 
   const extra = collectExtraSets(a);
   const compose = () => composeSets(loose.vault, id, loose.hushDir, extra);
-  const { secrets, layers, missing, unreadable, blocked } = await confirmLibraryLinks(loose.hushDir, compose(), compose, true);
+  const { secrets, layers, missing, unreadable, blocked, hostBounds } = await confirmLibraryLinks(loose.hushDir, compose(), compose, true);
   // A scoped member or CI identity in a project that also uses sets they were
   // never given: skipped, and said, so a missing variable has an explanation.
   if (unreadable.length) process.stderr.write(dim(`hush: not yours to read, skipped: ${unreadable.join(", ")}\n`));
@@ -132,6 +132,7 @@ export async function cmdRequest(a: Args): Promise<void> {
     substitute: list(a, "substitute"),
     insecure: bool(a, "insecure"),
     redactOmit,
+    ...(hostBounds ? { hostBounds } : {}),
     timeoutMs: (() => {
       const raw = str(a, "timeout");
       if (raw === undefined) return policy?.maxRunMs ?? 30_000;

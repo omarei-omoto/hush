@@ -8,6 +8,7 @@ import { requireIdentity } from "../identity.ts";
 import { parseEnvFile } from "../scan.ts";
 import { preview } from "../redact.ts";
 import { openGlobal, globalVaultName } from "../library.ts";
+import { triggerBackgroundMeshSync } from "../devices.ts";
 import { maybeNudge } from "../secure.ts";
 import { requestApproval } from "../approval.ts";
 import { type Args, bool, list, str } from "../cli/args.ts";
@@ -84,6 +85,7 @@ export async function cmdAddFile(a: Args, file: string): Promise<void> {
   if (!added) target.ensureEnvExists(slug); // describeEnv requires the env to exist
   target.describeEnv(slug, meta);
   target.save();
+  if (toLibrary) triggerBackgroundMeshSync();
   audit(loose.hushDir, { actor: "cli", action: "add", kind: "file", env: slug, as: asLabel, file, added, skipped, where: toLibrary ? "library" : "project" });
 
   info(`${green("✓")} stored ${bold(String(added))} secret(s) as ${bold(asLabel)} ${dim(`(${slug})`)} in ${where}`);
@@ -185,6 +187,7 @@ async function cmdAddKeyValue(a: Args): Promise<void> {
     const existed = vault.has(slug, key);
     vault.set(id, slug, key, value, str(a, "note"));
     vault.save();
+    if (where === "library") triggerBackgroundMeshSync();
     const short = shortValueWarning(key, value);
     if (short) warn(short);
     audit(loose.hushDir, { actor: "cli", action: existed ? "update" : "create", env: slug, key, where });
@@ -293,6 +296,7 @@ async function cmdAddService(a: Args, service: string): Promise<void> {
 
   if (!accountAlias) vault.describeEnv(slug, { label: asLabel });
   vault.save();
+  if (where === "library") triggerBackgroundMeshSync();
   audit(loose.hushDir, { actor: "cli", action: "add", kind: "service", service, env: slug, stored, where });
   info("");
   info(`${green("✓")} stored ${stored} value(s) for ${bold(slug)}`);

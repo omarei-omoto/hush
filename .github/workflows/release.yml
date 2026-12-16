@@ -52,8 +52,9 @@ jobs:
           pkg="$(node -p "require('./package.json').version")"
           src="$(node -p "require('fs').readFileSync('src/version.ts','utf8').match(/VERSION = \"([^\"]+)\"/)[1]")"
           mcp="$(node -p "require('./server.json').version")"
-          echo "tag=$tag package.json=$pkg src/version.ts=$src server.json=$mcp"
-          test "$tag" = "$pkg" && test "$pkg" = "$src" && test "$pkg" = "$mcp"
+          apk="$(node -p "require('fs').readFileSync('android/app/build.gradle.kts','utf8').match(/versionName\\s*=\\s*\"([^\"]+)\"/)[1]")"
+          echo "tag=$tag package.json=$pkg src/version.ts=$src server.json=$mcp android=$apk"
+          test "$tag" = "$pkg" && test "$pkg" = "$src" && test "$pkg" = "$mcp" && test "$pkg" = "$apk"
 
       - run: npm ci
       - run: npm run typecheck
@@ -232,9 +233,66 @@ jobs:
           path: release/hush-*
           if-no-files-found: error
 
+  android-apk:
+    name: build the Android companion APK
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      # Optional persistent signing keystore for seamless in-place APK upgrades
+      # via GitHub Releases, Obtainium, and IzzyOnDroid. See RELEASING.md.
+      ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: accept Android SDK licenses and ensure platform 36
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" >/dev/null
+          fi
+      - name: build and sign release APK
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cd android
+          chmod +x gradlew
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            trap 'rm -f "$RUNNER_TEMP/hush-android.p12"' EXIT
+            echo "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/hush-android.p12"
+            chmod 600 "$RUNNER_TEMP/hush-android.p12"
+            HUSH_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/hush-android.p12" \
+            HUSH_ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD" \
+            HUSH_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS" \
+            HUSH_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD" \
+              ./gradlew assembleRelease --no-daemon
+          else
+            echo "::notice::ANDROID_KEYSTORE_* secrets not configured; signing release APK with fallback debug key. Configure persistent release keystore secrets (RELEASING.md) for seamless upgrades."
+            HUSH_ANDROID_DEBUG_SIGN=1 ./gradlew assembleRelease --no-daemon
+          fi
+          cp app/build/outputs/apk/release/app-release.apk ../release/hush-android.apk
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -x "$SDK/build-tools/36.0.0/apksigner" ]; then
+            "$SDK/build-tools/36.0.0/apksigner" verify --verbose ../release/hush-android.apk
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-apk
+          path: release/hush-android.apk
+          if-no-files-found: error
+
   github-release:
     name: attest and attach the binaries
-    needs: [verify, sign-macos]
+    needs: [verify, sign-macos, android-apk]
     runs-on: ubuntu-24.04
     permissions:
       contents: write        # create the release and upload its files
@@ -250,6 +308,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: binaries-final
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-apk
           path: release
       # After signing: these are the bytes people download.
       - name: SHA256SUMS and manifests
@@ -278,8 +340,8 @@ jobs:
           awk -v v="$v" '$0 ~ "^## " v "( |$)" {on=1; next} on && /^## / {exit} on' CHANGELOG.md > /tmp/notes.md
           test -s /tmp/notes.md || echo "hush $v" > /tmp/notes.md
           case "$v" in
-            *-*) printf '\n---\nThis is a **beta**. Install it with `npm i -g @omarei/hush@beta`, or download a binary below; the stable channel (`npm i -g @omarei/hush`, Homebrew, install.sh) is unchanged. Every binary is listed in SHA256SUMS and has a build-provenance attestation.\n' >> /tmp/notes.md ;;
-            *) printf '\n---\nInstall: `curl -fsSL https://raw.githubusercontent.com/omarei-omoto/hush/main/scripts/install.sh | sh`, `brew install omarei-omoto/tap/hush`, or `npm i -g @omarei/hush`. Every binary is listed in SHA256SUMS and has a build-provenance attestation.\n' >> /tmp/notes.md ;;
+            *-*) printf '\n---\nThis is a **beta**. Install it with `npm i -g @omarei/hush@beta`, or download a binary / `hush-android.apk` below; the stable channel (`npm i -g @omarei/hush`, Homebrew, install.sh) is unchanged. Every artifact is listed in SHA256SUMS and has a build-provenance attestation.\n' >> /tmp/notes.md ;;
+            *) printf '\n---\nInstall CLI: `curl -fsSL https://raw.githubusercontent.com/omarei-omoto/hush/main/scripts/install.sh | sh`, `brew install omarei-omoto/tap/hush`, or `npm i -g @omarei/hush`. Android companion app: download `hush-android.apk` below (or track via Obtainium / F-Droid). Every artifact is listed in SHA256SUMS and has a build-provenance attestation.\n' >> /tmp/notes.md ;;
           esac
       - name: create the release (or add to one made by hand)
         env:

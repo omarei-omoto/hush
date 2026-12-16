@@ -544,3 +544,287 @@ describe("Daemon installation (#11) & QR light-terminal invert (#12)", () => {
     assert.equal(inverted[0], " ");
   });
 });
+
+describe("Native Android Keystore P-256 protocol", () => {
+  function makeNativePhone(rpId: string) {
+    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
+    const raw65 = Buffer.concat([
+      Buffer.from([0x04]),
+      Buffer.from(jwk.x, "base64url"),
+      Buffer.from(jwk.y, "base64url"),
+    ]);
+    return {
+      publicKey: raw65.toString("base64url"),
+      sign(domain: string, challenge: string): string {
+        const msg = Buffer.from(`${domain}\n${rpId}\n${challenge}`, "utf8");
+        return cryptoSign("sha256", msg, privateKey).toString("base64url");
+      },
+    };
+  }
+
+  test("pairs native Android device, approves over SSE with P-256 ECDSA, rejects wrong key/origin, unlocks & locks mesh", async () => {
+    const rpId = "127.0.0.1";
+    let unlockedBy: string | null = null;
+    let lockedCount = 0;
+
+    const hub = new WebAuthnHub({
+      rpId,
+      origin: "http://127.0.0.1:0",
+      hostName: "mac-mini-test",
+      getUrls: () => ["http://127.0.0.1:8791"],
+      getMeshStatus: async () => ({
+        vault: { keyCount: 42, setCount: 12 },
+        unlock: unlockedBy ? { active: true, by: unlockedBy, via: "passkey", remainingMs: 600_000 } : null,
+        computers: [{ name: "omarei-2", state: "synced", via: "lan", remoteKeyCount: 42 }],
+      }),
+      onNativeUnlock: async (deviceName, ttlSeconds) => {
+        unlockedBy = deviceName;
+        return { ok: true, expiresAt: Date.now() + ttlSeconds * 1000, remainingMs: ttlSeconds * 1000, notified: ["omarei-2"], unreachable: [] };
+      },
+      onNativeLock: async () => {
+        unlockedBy = null;
+        lockedCount++;
+        return { locked: true, notified: ["omarei-2"] };
+      },
+    });
+    const server = createWebAuthnServer(hub);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const port = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    (hub as unknown as { origin: string }).origin = base;
+    setActiveWebAuthnHub(hub);
+
+    try {
+      const pairing = hub.createPairing({ defaultName: "Pixel 9" });
+      const phone = makeNativePhone(rpId);
+      const attacker = makeNativePhone(rpId);
+
+      // 1. Fetch pair-info
+      const infoRes = await fetch(`${base}/approve/pair-info`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: pairing.token }),
+      });
+      assert.equal(infoRes.status, 200);
+      const info = (await infoRes.json()) as { challenge: string; rpId: string; hostName: string; urls: string[] };
+      assert.equal(info.hostName, "mac-mini-test");
+      assert.ok(info.urls.includes("http://127.0.0.1:8791"));
+
+      // 2. Reject browser Origin header on native register
+      const badOrigin = await fetch(`${base}/approve/register-native`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: base },
+        body: JSON.stringify({
+          token: pairing.token,
+          name: "Pixel 9",
+          publicKey: phone.publicKey,
+          signature: phone.sign("hush/native-register/v1", info.challenge),
+        }),
+      });
+      assert.equal(badOrigin.status, 403);
+
+      // 3. Reject mismatched signature (attacker signing for phone's key)
+      const badSig = await fetch(`${base}/approve/register-native`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          token: pairing.token,
+          name: "Pixel 9",
+          publicKey: phone.publicKey,
+          signature: attacker.sign("hush/native-register/v1", info.challenge),
+        }),
+      });
+      assert.equal(badSig.status, 400);
+
+      // 4. Valid hardware-key registration succeeds and burns the single-use token
+      const regRes = await fetch(`${base}/approve/register-native`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          token: pairing.token,
+          name: "Pixel 9",
+          platform: "android",
+          publicKey: phone.publicKey,
+          signature: phone.sign("hush/native-register/v1", info.challenge),
+        }),
+      });
+      assert.equal(regRes.status, 200);
+      const cred = (await regRes.json()) as { credentialId: string; deviceToken: string; deviceName: string; hostName: string };
+      assert.equal(cred.deviceName, "Pixel 9");
+      assert.equal(cred.hostName, "mac-mini-test");
+      assert.equal(loadWebAuthnDevices()[0]?.kind, "native-android");
+
+      // Reusing token fails
+      const reuse = await fetch(`${base}/approve/register-native`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          token: pairing.token,
+          publicKey: phone.publicKey,
+          signature: phone.sign("hush/native-register/v1", info.challenge),
+        }),
+      });
+      assert.equal(reuse.status, 404);
+
+      // 5. Connect SSE and receive live approval request
+      const sseAc = new AbortController();
+      const sseRes = await fetch(`${base}/approve/events`, {
+        headers: { authorization: `Bearer ${cred.deviceToken}` },
+        signal: sseAc.signal,
+      });
+      assert.equal(sseRes.status, 200);
+      const reader = sseRes.body!.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      const nextEvent = async (): Promise<{ event: string; data: Record<string, unknown> }> => {
+        while (true) {
+          const idx = buf.indexOf("\n\n");
+          if (idx >= 0) {
+            const block = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            let ev = "message";
+            let data = "";
+            for (const line of block.split("\n")) {
+              if (line.startsWith("event:")) ev = line.slice(6).trim();
+              else if (line.startsWith("data:")) data += line.slice(5).trim();
+            }
+            if (data) return { event: ev, data: JSON.parse(data) };
+          }
+          const { value, done } = await reader.read();
+          if (done) throw new Error("SSE ended unexpectedly");
+          buf += dec.decode(value, { stream: true });
+        }
+      };
+
+      const hello = await nextEvent();
+      assert.equal(hello.event, "hello");
+      assert.equal(hello.data.hostName, "mac-mini-test");
+
+      // Fire approval request via requestApproval (no local biometry)
+      const approvalPromise = requestApproval(
+        join(tmp, "proj"),
+        {
+          action: "request",
+          summary: "Request: POST https://fal.run/fal-ai/nano-banana",
+          detail: ["Injects: FAL_KEY"],
+          scope: "request:fal.run",
+          ttlSeconds: 900,
+          biometry: "required",
+          sessionGrant: false,
+        },
+        { authenticate: async () => "unavailable", platform: () => "linux", resolveDialogProgram: () => null },
+      );
+
+      const ev = await nextEvent();
+      assert.equal(ev.event, "approval");
+      assert.equal(ev.data.hostName, "mac-mini-test");
+      const reqId = ev.data.id as string;
+      const challenges = ev.data.challenges as { once: string };
+
+      // Wrong key signature is refused (403) and leaves request pending
+      const forged = await fetch(`${base}/approve/respond`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${cred.deviceToken}` },
+        body: JSON.stringify({
+          id: reqId,
+          decision: "once",
+          credentialId: cred.credentialId,
+          nativeSignature: attacker.sign("hush/native-approval/v1", challenges.once),
+        }),
+      });
+      assert.equal(forged.status, 403);
+
+      // Valid Android Keystore P-256 signature approves!
+      const okRes = await fetch(`${base}/approve/respond`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${cred.deviceToken}` },
+        body: JSON.stringify({
+          id: reqId,
+          decision: "once",
+          credentialId: cred.credentialId,
+          nativeSignature: phone.sign("hush/native-approval/v1", challenges.once),
+        }),
+      });
+      assert.equal(okRes.status, 200);
+      const outcome = await approvalPromise;
+      assert.equal(outcome.decision, "once");
+      assert.equal(outcome.via, "biometry");
+      assert.match(outcome.note ?? "", /Android Fingerprint/);
+      const firstResolved = await nextEvent();
+      assert.equal(firstResolved.event, "resolved");
+      assert.equal(firstResolved.data.id, reqId);
+
+      // 6. Remote biometric unlock challenge -> signed unlock -> status -> lock
+      const chRes = await fetch(`${base}/approve/unlock/challenge`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${cred.deviceToken}` },
+        body: JSON.stringify({ ttlSeconds: 900 }),
+      });
+      assert.equal(chRes.status, 200);
+      const ch = (await chRes.json()) as { challengeId: string; challenge: string; ttlSeconds: number };
+
+      const unlockRes = await fetch(`${base}/approve/unlock`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${cred.deviceToken}` },
+        body: JSON.stringify({
+          challengeId: ch.challengeId,
+          credentialId: cred.credentialId,
+          nativeSignature: phone.sign("hush/native-unlock/v1", `${ch.challenge}\n${ch.ttlSeconds}`),
+        }),
+      });
+      assert.equal(unlockRes.status, 200);
+      assert.equal(unlockedBy, "Pixel 9");
+
+      // Replaying the same unlock challenge fails (single-use)
+      const replayUnlock = await fetch(`${base}/approve/unlock`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${cred.deviceToken}` },
+        body: JSON.stringify({
+          challengeId: ch.challengeId,
+          credentialId: cred.credentialId,
+          nativeSignature: phone.sign("hush/native-unlock/v1", `${ch.challenge}\n${ch.ttlSeconds}`),
+        }),
+      });
+      assert.equal(replayUnlock.status, 404);
+
+      const statusRes = await fetch(`${base}/approve/status`, {
+        headers: { authorization: `Bearer ${cred.deviceToken}` },
+      });
+      assert.equal(statusRes.status, 200);
+      const st = (await statusRes.json()) as { hostName: string; unlock: { by: string } | null; vault: { keyCount: number } };
+      assert.equal(st.hostName, "mac-mini-test");
+      assert.equal(st.unlock?.by, "Pixel 9");
+      assert.equal(st.vault.keyCount, 42);
+
+      const lockRes = await fetch(`${base}/approve/lock`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${cred.deviceToken}` },
+      });
+      assert.equal(lockRes.status, 200);
+      assert.equal(unlockedBy, null);
+      assert.equal(lockedCount, 1);
+
+      // 7. AbortSignal cancellation broadcasts `resolved` to phone SSE immediately
+      const cancelAc = new AbortController();
+      const pendingP = hub.request(
+        { action: "run", summary: "Run: race-test", detail: [], code: "9999", ttlSeconds: null },
+        30_000,
+        cancelAc.signal,
+      );
+      const evRace = await nextEvent();
+      assert.equal(evRace.event, "approval");
+      cancelAc.abort();
+      const evResolved = await nextEvent();
+      assert.equal(evResolved.event, "resolved");
+      assert.equal(evResolved.data.id, evRace.data.id);
+      await pendingP;
+
+      sseAc.abort();
+    } finally {
+      hub.close();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+});

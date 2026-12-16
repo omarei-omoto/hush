@@ -186,4 +186,16 @@ describe("the MCP registry listing", () => {
     const release = readFileSync(join(root, ".github", "workflows", "release.yml"), "utf8");
     assert.match(release, /require\('\.\/server\.json'\)\.version/, "the release does not check server.json's version");
   });
+
+  test("Android companion APK matches package version and meets F-Droid / GitHub Release hygiene", () => {
+    const gradle = readFileSync(join(root, "android", "app", "build.gradle.kts"), "utf8");
+    const vMatch = /versionName\s*=\s*"([^"]+)"/.exec(gradle);
+    assert.equal(vMatch?.[1], pkg.version, "android/app/build.gradle.kts versionName must match package.json");
+    assert.match(gradle, /includeInApk\s*=\s*false/, "F-Droid requires dependenciesInfo.includeInApk = false");
+    assert.match(gradle, /vcsInfo\s*\{\s*include\s*=\s*false/, "Reproducible F-Droid builds require vcsInfo.include = false");
+    assert.ok(!/play-services|firebase|mlkit/i.test(gradle), "Android build must stay 100% FOSS without proprietary GMS/MLKit blobs");
+    const release = readFileSync(join(root, ".github", "workflows", "release.yml"), "utf8");
+    assert.match(release, /android-apk:/, "release.yml must include the android-apk job");
+    assert.match(release, /hush-android\.apk/, "release.yml must package and attach hush-android.apk");
+  });
 });

@@ -77,6 +77,21 @@ ad-hoc signed, and Homebrew users are one manual formula copy behind.
   are left out).
 - **Bun.** The version that builds the binaries is `.bun-version`. Bumping it is
   a normal change: CI builds twice and runs the whole suite against the result.
+- **Android companion APK (`hush-android.apk`).** Every release builds the
+  Android app in `android/`, hashes it into `SHA256SUMS`, attests it with
+  Sigstore build provenance, and attaches `hush-android.apk` to the GitHub
+  release. To sign every release with the **same persistent key** (required for
+  seamless in-place upgrades via GitHub Releases, Obtainium, and IzzyOnDroid),
+  generate a PKCS12 keystore once and store four GitHub secrets:
+  - `ANDROID_KEYSTORE_B64` — base64-encoded `.p12` keystore (`base64 -i hush-android-release.p12 | tr -d '\n'`)
+  - `ANDROID_KEYSTORE_PASSWORD` — keystore password
+  - `ANDROID_KEY_ALIAS` — key alias (e.g. `hush`)
+  - `ANDROID_KEY_PASSWORD` — key password
+  Without those secrets, CI falls back to an ephemeral debug key (`HUSH_ANDROID_DEBUG_SIGN=1`).
+  **F-Droid** builds directly from source using unsigned release APKs (the default
+  when signing env vars are unset), with Google Play `dependenciesInfo` and `vcsInfo`
+  disabled. Ready-to-submit F-Droid recipe: `android/fdroid/dev.tryhush.app.yml`
+  and Fastlane metadata: `fastlane/metadata/android/en-US/`.
 
 ## The docs site at tryhush.dev, once
 

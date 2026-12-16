@@ -159,10 +159,10 @@ function renderPairingCard(p){
 
   const phoneCol=h("div",{class:"devcol"},
     h("h3",{text:"Add a phone or passkey"}),
-    h("p",{class:"muted",text:"Scan with your Android phone (Fingerprint), iPhone (Face ID), or open on another Mac (Touch ID). No app required."}),
+    h("p",{class:"muted",text:"Scan with the Hush Android app (instant fingerprint popup on Wi-Fi or Tailscale), or open in Safari/Chrome for iPhone Face ID / Mac Touch ID."}),
     p.phoneNeedsHttps
       ?h("div",{class:"banner warn",style:"margin:6px 0 8px"},icon("alert"),
-        h("span",{text:"Browsers require HTTPS for phone passkeys. Enable HTTPS certificates in Tailscale DNS for instant QR pairing over your Tailnet, or open the link on this machine to test local Touch ID."}))
+        h("span",{text:"Tailscale HTTPS is off — the Hush Android app still pairs over Wi-Fi LAN directly from this QR code. For browser passkeys, enable HTTPS in Tailscale DNS."}))
       :null,
     h("div",{class:"qrwrap"},
       h("img",{src:p.phoneQrDataUri,alt:"QR code to pair a phone passkey",class:"qrimg"}),
@@ -317,10 +317,11 @@ function renderDevices(page){
       h("p",{text:"Click Add device to scan a QR code with your Android phone (Fingerprint), iPhone (Face ID), or another Mac (Touch ID)."})));
   }else{
     pks.forEach(function(p){
+      const badgeText=p.kind==="native-android"?"Android app":p.kind==="native-ios"?"iOS app":"Passkey";
       pkList.append(h("div",{class:"li"},
         icon("lock"),
         h("div",{class:"body"},
-          h("div",{class:"t"},h("span",{text:p.name})," ",h("span",{class:"badge ok",text:"Passkey"})),
+          h("div",{class:"t"},h("span",{text:p.name})," ",h("span",{class:"badge ok",text:badgeText})),
           h("div",{class:"d mono",text:p.origin+" · paired "+ago(p.pairedAt)})),
         h("button",{type:"button",class:"btn sm ghost",onclick:function(){removeDeviceConfirm(p,"passkey")}},"Remove")));
     });

@@ -6,7 +6,7 @@
  * that a property holds; it is only evidence that something would notice if it
  * stopped holding, and that is a claim you have to test by breaking the code.
  */
-import { test, describe } from "node:test";
+import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir, platform } from "node:os";
@@ -91,6 +91,19 @@ describe("repo scan", () => {
 });
 
 describe("approval", () => {
+  let savedHome: string | undefined;
+  let isolatedHome: string;
+  beforeEach(() => {
+    savedHome = process.env.HUSH_HOME;
+    isolatedHome = scratch();
+    process.env.HUSH_HOME = isolatedHome;
+  });
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env.HUSH_HOME;
+    else process.env.HUSH_HOME = savedHome;
+    rmSync(isolatedHome, { recursive: true, force: true });
+  });
+
   const base = { action: "run", summary: "Run: deploy.sh", scope: "run:prod", timeoutMs: 400 };
   /**
    * A host with no dialog: an approval that is not answered by the injected

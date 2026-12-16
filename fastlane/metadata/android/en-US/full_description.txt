@@ -1,0 +1,11 @@
+Hush is the native Android companion for the open-source Hush secrets vault (https://tryhush.dev) — envelope-encrypted developer secrets your AI agents can use without ever reading.
+
+When an AI agent or CLI command on your Mac, Linux, or Windows machine requests a protected credential, Hush wakes your phone and pops up Android's native Fingerprint prompt instantaneously so you can approve or deny with hardware-backed cryptographic proof.
+
+Key features:
+• Instant Fingerprint popups: Persistent low-power SSE link to one or more paired computers wakes your screen and opens BiometricPrompt with the exact command/URL, secret names, and 4-digit verification code.
+• Hardware-enforced cryptography: Generates a NIST P-256 key inside AndroidKeyStore (StrongBox with TEE fallback) with AUTH_BIOMETRIC_STRONG and zero validity window — every approval requires a fresh live fingerprint scan via CryptoObject.
+• Value-blind security: Plaintext secret values never leave your computer and are never transmitted to your phone.
+• Works over Tailscale AND home Wi-Fi LAN: Automatic endpoint failover across Tailnet HTTPS, RFC1918 LAN, private overlays, and custom HTTPS tunnels.
+• One-tap Biometric Mesh Unlock & Panic Lock: Touch your fingerprint once to unlock all paired computers for 15–60 minutes, or lock every machine instantly.
+• 100% open source, zero trackers, zero Google Play Services: Built with offline CameraX + ZXing QR pairing and AES-256-GCM hardware-keystore encrypted local storage.

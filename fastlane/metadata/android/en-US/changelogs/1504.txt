@@ -1,0 +1,6 @@
+Initial Android companion release:
+• Instant Android Fingerprint (BiometricPrompt + CryptoObject) approval popups over SSE
+• Hardware-backed AndroidKeyStore NIST P-256 signing (StrongBox / TEE)
+• QR code pairing with automatic Tailscale HTTPS and Wi-Fi LAN failover
+• Live paired Mac dashboard, sibling sync status, one-tap mesh unlock, and panic lock
+• 100% FOSS dependencies with zero Google Play Services

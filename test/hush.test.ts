@@ -1,4 +1,4 @@
-import { test, describe } from "node:test";
+import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync, readdirSync, chmodSync, existsSync, utimesSync , statSync } from "node:fs";
 import { tmpdir, platform, hostname } from "node:os";
@@ -471,6 +471,19 @@ describe("accounts", () => {
 });
 
 describe("approval", () => {
+  let savedHome: string | undefined;
+  let isolatedHome: string;
+  beforeEach(() => {
+    savedHome = process.env.HUSH_HOME;
+    isolatedHome = scratch();
+    process.env.HUSH_HOME = isolatedHome;
+  });
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env.HUSH_HOME;
+    else process.env.HUSH_HOME = savedHome;
+    rmSync(isolatedHome, { recursive: true, force: true });
+  });
+
   /** A host with nothing to put in front of a human. */
   const noDialog = { authenticate: async () => "unavailable" as const, platform: () => "linux" };
 
@@ -865,27 +878,32 @@ describe("audit regressions", () => {
   });
 
   test("an approval granted for one vault does not carry to another", async () => {
-    process.env.HUSH_BIOMETRY = "off";
-    clearApprovalCache();
+    const savedHome = process.env.HUSH_HOME;
     const vaultA = scratch();
     const vaultB = scratch();
+    process.env.HUSH_HOME = join(vaultA, "hush-home");
+    process.env.HUSH_BIOMETRY = "off";
+    clearApprovalCache();
+    try {
+      const deps = { authenticate: async () => "ok" as const, platform: () => "linux" };
+      const first = await requestApproval(vaultA, {
+        action: "run", summary: "deploy", scope: "run:default", ttlSeconds: 900, timeoutMs: 5000,
+        biometry: "preferred",
+      }, deps);
+      assert.equal(first.decision, "session");
 
-    const deps = { authenticate: async () => "ok" as const, platform: () => "linux" };
-    const first = await requestApproval(vaultA, {
-      action: "run", summary: "deploy", scope: "run:default", ttlSeconds: 900, timeoutMs: 5000,
-      biometry: "preferred",
-    }, deps);
-    assert.equal(first.decision, "session");
-
-    // Same scope string, different vault: must ask again, not reuse the grant.
-    const other = await requestApproval(vaultB, {
-      action: "run", summary: "deploy", scope: "run:default", ttlSeconds: 900, timeoutMs: 600,
-    }, { ...deps, authenticate: async () => "unavailable" as const });
-    assert.equal(other.cached, false, "a grant leaked between vaults");
-    assert.equal(other.decision, "deny");
-
-    for (const d of [vaultA, vaultB]) rmSync(d, { recursive: true, force: true });
-    delete process.env.HUSH_BIOMETRY;
+      // Same scope string, different vault: must ask again, not reuse the grant.
+      const other = await requestApproval(vaultB, {
+        action: "run", summary: "deploy", scope: "run:default", ttlSeconds: 900, timeoutMs: 600,
+      }, { ...deps, authenticate: async () => "unavailable" as const });
+      assert.equal(other.cached, false, "a grant leaked between vaults");
+      assert.equal(other.decision, "deny");
+    } finally {
+      if (savedHome === undefined) delete process.env.HUSH_HOME;
+      else process.env.HUSH_HOME = savedHome;
+      delete process.env.HUSH_BIOMETRY;
+      for (const d of [vaultA, vaultB]) rmSync(d, { recursive: true, force: true });
+    }
   });
 
   test("a failed re-seal leaves the member list unchanged", () => {
@@ -2089,30 +2107,35 @@ describe("gaps found by the broad mutation sweep", () => {
   test('a one-off approval is not remembered, only "allow 15 min" is', async () => {
     clearApprovalCache();
     const dir = scratch();
+    const savedHome = process.env.HUSH_HOME;
+    process.env.HUSH_HOME = join(dir, "hush-home");
+    try {
+      // "Allow once" is what the dialog's default button returns; the fake
+      // desktop stands in for the human clicking it.
+      process.env.DISPLAY = ":0";
+      process.env.FAKE_EXIT = "0";
+      const once = await requestApproval(dir, {
+        action: "run", summary: "x", scope: "run:same-scope", ttlSeconds: 900, timeoutMs: 5000,
+      }, {
+        authenticate: async () => "unavailable" as const,
+        platform: () => "linux",
+        resolveDialogProgram: (cmd) => (cmd === "zenity" ? ZENITY : null),
+      });
+      assert.equal(once.decision, "once");
+      delete process.env.DISPLAY;
+      delete process.env.FAKE_EXIT;
 
-    // "Allow once" is what the dialog's default button returns; the fake
-    // desktop stands in for the human clicking it.
-    process.env.DISPLAY = ":0";
-    process.env.FAKE_EXIT = "0";
-    const once = await requestApproval(dir, {
-      action: "run", summary: "x", scope: "run:same-scope", ttlSeconds: 900, timeoutMs: 5000,
-    }, {
-      authenticate: async () => "unavailable" as const,
-      platform: () => "linux",
-      resolveDialogProgram: (cmd) => (cmd === "zenity" ? ZENITY : null),
-    });
-    assert.equal(once.decision, "once");
-    delete process.env.DISPLAY;
-    delete process.env.FAKE_EXIT;
-
-    // A second request for the same scope must ask again.
-    const second = await requestApproval(dir, {
-      action: "run", summary: "x", scope: "run:same-scope", ttlSeconds: 900, timeoutMs: 600,
-    }, { authenticate: async () => "unavailable" as const, platform: () => "linux" });
-    assert.equal(second.cached, false, '"allow once" was cached as if it were a session');
-    assert.equal(second.decision, "deny");
-
-    rmSync(dir, { recursive: true, force: true });
+      // A second request for the same scope must ask again.
+      const second = await requestApproval(dir, {
+        action: "run", summary: "x", scope: "run:same-scope", ttlSeconds: 900, timeoutMs: 600,
+      }, { authenticate: async () => "unavailable" as const, platform: () => "linux" });
+      assert.equal(second.cached, false, '"allow once" was cached as if it were a session');
+      assert.equal(second.decision, "deny");
+    } finally {
+      if (savedHome === undefined) delete process.env.HUSH_HOME;
+      else process.env.HUSH_HOME = savedHome;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("common configuration values are not masked as if they were secrets", () => {

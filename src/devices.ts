@@ -1137,8 +1137,9 @@ async function meshFetchJson<T>(
   peerUrl: string,
   method: "GET" | "POST",
   path: string,
-  opts: { body?: unknown; signer?: Signer; timeoutMs?: number; allowTunnel?: boolean } = {},
+  opts: { body?: unknown; signer?: Signer; timeoutMs?: number; allowTunnel?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ status: number; data: T }> {
+  if (opts.signal?.aborted) throw new Error("request aborted");
   const { url: origin } = assertPeerUrl(peerUrl, { allowTunnel: opts.allowTunnel });
   const bodyStr = opts.body === undefined ? "" : JSON.stringify(opts.body);
   const sigHeaders = opts.signer ? signMeshRequest(opts.signer, method, path, bodyStr) : {};
@@ -1146,6 +1147,8 @@ async function meshFetchJson<T>(
   const timeoutMs = Math.min(Math.max(500, opts.timeoutMs ?? 8000), 120_000);
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
+  const onAbort = () => controller.abort();
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const res = await fetch(`${origin}${path}`, {
       method,
@@ -1168,6 +1171,7 @@ async function meshFetchJson<T>(
     throw new Error(describeFetchError(err, origin));
   } finally {
     clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -1303,7 +1307,7 @@ async function meshFetchPeer<T>(
   peer: TrustedDevice,
   method: "GET" | "POST",
   path: string,
-  opts: { body?: unknown; signer?: Signer; timeoutMs?: number; allowRediscover?: boolean } = {},
+  opts: { body?: unknown; signer?: Signer; timeoutMs?: number; allowRediscover?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ status: number; data: T; usedUrl: string; recovered?: boolean }> {
   const allowTunnel = peer.scope === "tunnel";
   const all = peerAllUrls(peer);
@@ -1584,6 +1588,79 @@ export class DeviceMeshServer {
     this.hub = new WebAuthnHub({
       rpId,
       origin: initialOrigin,
+      hostName: this.name,
+      getUrls: () => this._urls,
+      getMeshStatus: async () => {
+        const view = await devicesOverview(this, { checkPeers: true });
+        return {
+          scope: view.self.scope,
+          tailnetOnly: view.self.tailnetOnly,
+          vault: view.self.vault,
+          unlock: view.unlock,
+          computers: view.computers.map((c) => ({
+            id: c.id,
+            name: c.name,
+            scope: c.scope,
+            state: c.live?.state ?? "offline",
+            via: c.live?.via ?? null,
+            latencyMs: c.live?.latencyMs ?? null,
+            remoteKeyCount: c.live?.remoteKeyCount ?? null,
+            unlocked: Boolean(c.live?.unlocked),
+          })),
+          passkeys: view.passkeys.map((p) => ({
+            id: p.id,
+            name: p.name,
+            kind: p.kind ?? "webauthn",
+            pairedAt: p.pairedAt,
+          })),
+        };
+      },
+      onNativeUnlock: async (deviceName, ttlSeconds) => {
+        const ttl = Math.min(Math.max(60, Math.round(ttlSeconds)), MAX_UNLOCK_TTL_SECONDS);
+        const id = requireIdentity();
+        const signer = meshSigner(id);
+        const curNet = detectNetworkInfo();
+        const grant = issueMeshUnlockGrant(signer, {
+          issuedBy: deviceName,
+          scope: curNet.scope,
+          via: "passkey",
+          ttlSeconds: ttl,
+        });
+        const curState = loadMeshState();
+        saveMeshState({ ...curState, grant });
+        const notified: string[] = [];
+        const unreachable: string[] = [];
+        const peers = loadTrustedDevices();
+        await Promise.all(
+          peers.map(async (peer) => {
+            if (!peerAllUrls(peer).length) return;
+            try {
+              const res = await meshFetchPeer<{ ok?: boolean }>(peer, "POST", "/mesh/unlock", {
+                signer,
+                body: { grant },
+                timeoutMs: 4000,
+              });
+              if (res.status === 200 && res.data.ok) notified.push(peer.name);
+              else unreachable.push(peer.name);
+            } catch {
+              unreachable.push(peer.name);
+            }
+          }),
+        );
+        this.opts.onEvent?.({ kind: "unlocked", device: deviceName, detail: `unlocked mesh for ${Math.round(ttl / 60)}m (native app)` });
+        return {
+          ok: true,
+          expiresAt: grant.expiresAt,
+          remainingMs: Math.max(0, grant.expiresAt - Date.now()),
+          notified,
+          unreachable,
+        };
+      },
+      onNativeLock: async (deviceName) => {
+        const locked = await lockMeshDevices();
+        this.opts.onEvent?.({ kind: "locked", device: deviceName, detail: "locked all devices (native app)" });
+        return locked;
+      },
       onEvent: (ev) => this.opts.onEvent?.({ kind: `passkey.${ev.kind}`, detail: ev.detail, device: ev.device }),
     });
 
@@ -1910,15 +1987,23 @@ export class DeviceMeshServer {
     const computerCommand = `hush devices join ${computerCode}`;
 
     const phone = this.hub.createPairing({ defaultName: `${this.name}-phone`, ttlMs });
+    // Include the LAN companion endpoint in the URL hash fragment (never sent to servers)
+    // so the native Hush Android app can pair over plain Wi-Fi LAN OR Tailscale HTTPS from one QR code,
+    // while browsers ignore `&lan=...` and keep using the primary HTTPS URL cleanly.
+    const lanHint =
+      !this.tailnetOnly && this._lanUrl && this._lanUrl !== this.hub.origin && !this._lanUrl.includes("127.0.0.1")
+        ? `&lan=${encodeURIComponent(this._lanUrl)}`
+        : "";
+    const phoneUrl = `${phone.url}${lanHint}`;
     const phoneNeedsHttps = !this.tlsActive;
-    const phoneQrDataUri = qrToSvgDataUri(phone.url);
+    const phoneQrDataUri = qrToSvgDataUri(phoneUrl);
 
     this.pairing = {
       secret,
       expiresAt,
       failedAttempts: 0,
       phoneToken: phone.token,
-      phoneUrl: phone.url,
+      phoneUrl,
       phoneQrDataUri,
       phoneNeedsHttps,
       computerCode,
@@ -3104,7 +3189,9 @@ export function hasMeshPeerApprovers(): boolean {
 export async function requestMeshPeerApproval(
   req: MeshPeerApprovalRequest,
   timeoutMs = 120_000,
+  signal?: AbortSignal,
 ): Promise<MeshPeerApprovalOutcome | null> {
+  if (signal?.aborted) return null;
   const peers = loadTrustedDevices().filter((d) => peerAllUrls(d).length > 0);
   if (!peers.length) return null;
   let id: Opener;
@@ -3120,6 +3207,7 @@ export async function requestMeshPeerApproval(
   const mySpk = encodeSpk(signer.spk);
   const reqHash = sha256Hex(canonicalJson(req));
   for (const peer of peers) {
+    if (signal?.aborted) return null;
     try {
       const body = peer.xpk
         ? { box: sealMeshEnvelope(JSON.stringify(req), peer.xpk, `approve-req:${peer.spk}`) }
@@ -3130,6 +3218,7 @@ export async function requestMeshPeerApproval(
         signer,
         body,
         timeoutMs: Math.min(Math.max(2000, timeoutMs), 120_000),
+        signal,
       });
       if (r.status !== 200) continue;
       const decoded = r.data.box
@@ -3487,7 +3576,7 @@ export async function devicesOverview(
     vault: { keyCount: number; setCount: number; hash: string };
   };
   computers: (TrustedDevice & { live?: PeerLiveStatus })[];
-  passkeys: Pick<WebAuthnDevice, "id" | "name" | "rpId" | "origin" | "pairedAt">[];
+  passkeys: Pick<WebAuthnDevice, "id" | "name" | "kind" | "rpId" | "origin" | "pairedAt">[];
   unlock: {
     active: true;
     by: string;
@@ -3503,9 +3592,10 @@ export async function devicesOverview(
   const bio = biometryStatus();
   const st = loadMeshState();
   const rawComputers = loadTrustedDevices();
-  const passkeys = loadWebAuthnDevices().map(({ id, name, rpId, origin, pairedAt }) => ({
+  const passkeys = loadWebAuthnDevices().map(({ id, name, kind, rpId, origin, pairedAt }) => ({
     id,
     name,
+    ...(kind ? { kind } : {}),
     rpId,
     origin,
     pairedAt,

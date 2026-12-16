@@ -2,6 +2,23 @@
 
 All notable changes to hush. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [semver](https://semver.org). Pre-1.0, minor versions may break things — each entry says so when it does.
 
+## 0.15.4 — 2026-12-16
+
+Nothing breaks for existing vaults or paired devices; upgrade on your Macs to pair the native Hush Android app for instant fingerprint approval popups.
+
+### Added
+
+- **Native Android companion app (`hush-android.apk`, GitHub Releases & F-Droid ready):** native Kotlin + Jetpack Compose companion app under `android/` with:
+  - **Instant Android Fingerprint (`BiometricPrompt`) popups:** keeps a low-power foreground SSE link open to one or more paired computers with automatic Tailscale HTTPS ↔ Wi-Fi LAN failover, wakes the screen, displays the exact command/URL, secret names (zero secret values), and 4-digit verification code, and auto-launches native Fingerprint verification immediately.
+  - **Hardware-enforced AndroidKeyStore P-256 signing:** generates a per-computer NIST P-256 key in StrongBox/TEE (`AUTH_BIOMETRIC_STRONG`, `validityDurationSeconds = 0`, `setInvalidatedByBiometricEnrollment(true)`) so every approval and unlock requires a live `BiometricPrompt.CryptoObject` signature; paired tokens are stored AES-256-GCM encrypted under AndroidKeyStore (`allowBackup="false"`).
+  - **Live mesh dashboard & biometric controls:** check paired computers, sync parity, active unlock countdown, tap Fingerprint once to unlock all paired computers (`15m` / `30m` / `1h`), panic-lock all computers, or fire a zero-secret test popup.
+  - **100% FOSS & F-Droid / IzzyOnDroid / Obtainium distribution:** zero Google Play Services / ML Kit blobs (offline CameraX + ZXing QR scanner), stripped `dependenciesInfo` and `vcsInfo`, Fastlane metadata under `fastlane/metadata/android/en-US/`, ready-to-submit F-Droid recipe (`android/fdroid/dev.tryhush.app.yml`), and automated Sigstore-attested APK builds on every GitHub Release.
+- **Native mobile biometric protocol & parallel phone + Mac approval racing:** added `/approve/register-native`, native P-256 verification on `/approve/respond`, `/approve/status`, `/approve/unlock/challenge`, `/approve/unlock`, `/approve/lock`, `/approve/test`, and `#pair=...&lan=...` QR fragments so one QR code pairs over Tailnet HTTPS or Wi-Fi LAN. When both a paired phone and a trusted computer are available on a headless host, Hush now races both in parallel so whichever biometric you touch first wins instantaneously and cancels the other prompt.
+
+### Fixed
+
+- **Background daemon startup check (`hush devices serve --install`):** increased startup wait window from 5s to 12s for macOS `launchd` + cold Tailscale boot, and tracked the stderr log byte offset before install so stale errors from previous versions are never printed on slow starts.
+
 ## 0.15.3 — 2026-12-16
 
 Nothing breaks for existing vaults or paired devices; upgrade on both machines for live cryptographic sync status, self-healing port rediscovery, and guided troubleshooting.

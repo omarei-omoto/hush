@@ -1,0 +1,36 @@
+# Ready-to-submit F-Droid metadata recipe for https://gitlab.com/fdroid/fdroiddata
+# Submit as: metadata/dev.tryhush.app.yml
+#
+# F-Droid builds directly from source using unsigned release APKs (dependenciesInfo
+# and vcsInfo are disabled in android/app/build.gradle.kts). Once a permanent release
+# keystore is configured in GitHub Releases, you can optionally add `Binaries:` for
+# F-Droid Reproducible Builds.
+
+Categories:
+  - Security
+  - System
+License: MIT
+AuthorName: Omar EI
+AuthorWebSite: https://tryhush.dev
+WebSite: https://tryhush.dev
+SourceCode: https://github.com/omarei-omoto/hush
+IssueTracker: https://github.com/omarei-omoto/hush/issues
+Changelog: https://github.com/omarei-omoto/hush/blob/main/CHANGELOG.md
+
+AutoName: Hush
+
+RepoType: git
+Repo: https://github.com/omarei-omoto/hush.git
+
+Builds:
+  - versionName: 0.15.4
+    versionCode: 1504
+    commit: v0.15.4
+    subdir: android/app
+    gradle:
+      - yes
+
+AutoUpdateMode: Version v%v
+UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
+CurrentVersion: 0.15.4
+CurrentVersionCode: 1504

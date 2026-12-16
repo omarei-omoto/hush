@@ -3,7 +3,7 @@
  * sync your encrypted global library across machines, and bio-auth on one
  * device to unlock the rest on the same LAN or Tailnet.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { requestApproval } from "../approval.ts";
 import { biometryStatus } from "../biometry.ts";
 import { installDevicesDaemon, uninstallDevicesDaemon } from "../daemon.ts";
@@ -63,9 +63,19 @@ function canAutoInstallDaemon(a: Args): boolean {
   return true;
 }
 
-function readLogTail(path: string, maxLines = 12): string {
+function fileSizeOrZero(path: string): number {
   try {
-    return readFileSync(path, "utf8").trim().split("\n").slice(-maxLines).join("\n");
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
+function readLogTail(path: string, fromByteOffset = 0, maxLines = 12): string {
+  try {
+    const buf = readFileSync(path);
+    if (buf.length <= fromByteOffset) return "";
+    return buf.subarray(fromByteOffset).toString("utf8").trim().split("\n").slice(-maxLines).join("\n");
   } catch {
     return "";
   }
@@ -87,14 +97,16 @@ async function ensureBackgroundMesh(
   if (opts.tunnelUrl) args.push("--tunnel", opts.tunnelUrl);
 
   try {
+    const pre = installDevicesDaemon(args, { dryRun: true });
+    const errOffset = fileSizeOrZero(pre.errPath);
     const installed = installDevicesDaemon(args);
-    const live = await waitForLocalMeshControl(5000);
+    const live = await waitForLocalMeshControl(12_000);
     if (live) {
       const urls = live.meshUrls?.length ? live.meshUrls.join(", ") : live.meshUrl;
       info(`${green("✓")} background mesh running on ${cyan(urls)}`);
       return live;
     }
-    const tail = readLogTail(installed.errPath);
+    const tail = readLogTail(installed.errPath, errOffset);
     if (tail) {
       info(yellow(`  Note: background service did not answer yet (${installed.errPath}):`));
       info(dim(`  ${tail.split("\n").join("\n  ")}`));
@@ -190,7 +202,8 @@ async function lsDevices(a: Args): Promise<void> {
     info("");
     info(bold("Paired phones & passkeys"));
     for (const p of view.passkeys) {
-      info(`  ${bold(shown(p.name))}  ${dim(p.origin)}  ${dim(`paired ${p.pairedAt.slice(0, 10)}`)}`);
+      const kindTag = p.kind === "native-android" ? "Android app" : p.kind === "native-ios" ? "iOS app" : "Passkey";
+      info(`  ${bold(shown(p.name))}  ${green(kindTag)}  ${dim(p.origin)}  ${dim(`paired ${p.pairedAt.slice(0, 10)}`)}`);
     }
   }
 
@@ -230,12 +243,11 @@ async function pairDevice(a: Args): Promise<void> {
         process.once("SIGTERM", onSig);
         try {
           if (phoneOnly) {
-            info(bold("Pair a phone or browser passkey (Face ID / Android Fingerprint / Touch ID)"));
+            info(bold("Pair a phone (Hush Android app or browser passkey)"));
             info("");
             if (session.phoneNeedsHttps) {
               info(yellow("  Note: Tailscale HTTPS certificate is not active on this machine."));
-              info(dim("  Browsers require HTTPS for phone passkeys. Enable HTTPS in Tailscale DNS settings,"));
-              info(dim("  or open the localhost URL below in Safari/Chrome on this same Mac."));
+              info(dim("  Scan with the Hush Android app over Wi-Fi LAN, or enable Tailscale HTTPS for browser passkeys."));
               info("");
             }
             if (!bool(a, "no-qr")) {
@@ -243,11 +255,13 @@ async function pairDevice(a: Args): Promise<void> {
               info("");
             }
             info(`  ${cyan(session.phoneUrl)}`);
-            info(dim("\n  Waiting for biometric registration (expires in 5m; Ctrl-C to cancel)…\n"));
+            info(dim("\n  Scan with the Hush Android app (instant fingerprint popup on Wi-Fi or Tailscale) or open in a browser."));
+            info(dim("  Waiting for biometric registration (expires in 5m; Ctrl-C to cancel)…\n"));
 
             const device = await waitLocalControlPhone(session.phoneToken, ac.signal);
             if (!device) die("Pairing cancelled or timed out.");
-            info(`${green("✓")} paired passkey ${bold(shown(device.name))} (${device.rpId})`);
+            const kindLabel = device.kind === "native-android" ? "Android app" : device.kind === "native-ios" ? "iOS app" : "passkey";
+            info(`${green("✓")} paired ${kindLabel} ${bold(shown(device.name))} (${device.rpId})`);
             return;
           }
 
@@ -295,12 +309,11 @@ async function pairDevice(a: Args): Promise<void> {
     const session = server.startPairing({ ttlMs: 300_000 });
 
     if (phoneOnly) {
-      info(bold("Pair a phone or browser passkey (Face ID / Android Fingerprint / Touch ID)"));
+      info(bold("Pair a phone (Hush Android app or browser passkey)"));
       info("");
       if (session.phoneNeedsHttps) {
         info(yellow("  Note: Tailscale HTTPS certificate is not active on this machine."));
-        info(dim("  Browsers require HTTPS for phone passkeys. Enable HTTPS in Tailscale DNS settings,"));
-        info(dim("  or open the localhost URL below in Safari/Chrome on this same Mac."));
+        info(dim("  Scan with the Hush Android app over Wi-Fi LAN, or enable Tailscale HTTPS for browser passkeys."));
         info("");
       }
       if (!bool(a, "no-qr")) {
@@ -308,7 +321,8 @@ async function pairDevice(a: Args): Promise<void> {
         info("");
       }
       info(`  ${cyan(session.phoneUrl)}`);
-      info(dim("\n  Waiting for biometric registration (expires in 5m; Ctrl-C to cancel)…\n"));
+      info(dim("\n  Scan with the Hush Android app (instant fingerprint popup on Wi-Fi or Tailscale) or open in a browser."));
+      info(dim("  Waiting for biometric registration (expires in 5m; Ctrl-C to cancel)…\n"));
 
       const ac = new AbortController();
       const onSig = () => ac.abort();
@@ -317,7 +331,8 @@ async function pairDevice(a: Args): Promise<void> {
       try {
         const device = await server.hub.waitForPairing(session.phoneToken, ac.signal);
         if (!device) die("Pairing cancelled or timed out.");
-        info(`${green("✓")} paired passkey ${bold(shown(device.name))} (${device.rpId})`);
+        const kindLabel = device.kind === "native-android" ? "Android app" : device.kind === "native-ios" ? "iOS app" : "passkey";
+        info(`${green("✓")} paired ${kindLabel} ${bold(shown(device.name))} (${device.rpId})`);
       } finally {
         process.removeListener("SIGINT", onSig);
         process.removeListener("SIGTERM", onSig);
@@ -464,14 +479,19 @@ async function serveDevices(a: Args): Promise<void> {
     if (allowLan) args.push("--allow-lan");
     if (tailnetOnly) args.push("--tailnet-only");
     if (tunnelUrl) args.push("--tunnel", tunnelUrl);
+    const pre = installDevicesDaemon(args, { dryRun: true });
+    const errOffset = fileSizeOrZero(pre.errPath);
     const res = installDevicesDaemon(args);
-    const live = await waitForLocalMeshControl(5000);
+    const live = await waitForLocalMeshControl(12_000);
     if (!live) {
-      const tail = readLogTail(res.errPath);
-      die(
-        `Background service was installed (${res.unitPath}), but did not start cleanly.` +
-          (tail ? `\n\n${tail}` : `\nCheck logs at ${res.errPath}`),
-      );
+      const tail = readLogTail(res.errPath, errOffset);
+      if (tail) {
+        die(`Background service was installed (${res.unitPath}), but did not start cleanly.\n\n${tail}`);
+      }
+      info(`${yellow("○")} background service installed (${res.manager}), still starting up — run ${cyan("hush devices")} in a few seconds to confirm.`);
+      info(`  ${dim(res.unitPath)}`);
+      info(`  ${dim(`Logs: ${res.logPath}`)}`);
+      return;
     }
     const endpoints = live.meshUrls?.length ? live.meshUrls.join(" · ") : live.meshUrl;
     info(`${green("✓")} background service running on ${cyan(endpoints)} (${res.manager})`);

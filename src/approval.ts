@@ -317,6 +317,9 @@ export async function requestApproval(
       return { decision: "deny", code, cached: false, via: "biometry" };
     }
     if (!biometrySwitchedOff && webAuthnApprovalAvailable(req.approverFor)) {
+      if (!req.noRelay && hasMeshPeerApprovers()) {
+        return viaPhoneAndMeshPeer(hushDir, req, code, timeoutMs, true);
+      }
       return viaWebAuthn(hushDir, req, code, timeoutMs);
     }
     if (mode === "required") {
@@ -339,6 +342,9 @@ export async function requestApproval(
 
   const backend = currentBackend(deps);
   if (!backend && !promptSwitchedOff && webAuthnApprovalAvailable(req.approverFor)) {
+    if (!req.noRelay && hasMeshPeerApprovers()) {
+      return viaPhoneAndMeshPeer(hushDir, req, code, timeoutMs, false);
+    }
     return viaWebAuthn(hushDir, req, code, timeoutMs);
   }
   if (!backend && !req.noRelay && !promptSwitchedOff && hasMeshPeerApprovers()) {
@@ -394,6 +400,7 @@ async function viaWebAuthn(
   req: ApprovalRequest,
   code: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<ApprovalResult> {
   const sessionGrant = req.sessionGrant !== false;
   const outcome = await requestWebAuthnApproval(
@@ -406,6 +413,7 @@ async function viaWebAuthn(
       ...(req.approverFor ? { approverFor: req.approverFor } : {}),
     },
     timeoutMs,
+    signal,
   );
   if (!outcome) return { decision: "deny", code, cached: false, via: "none", note: "no paired phone/WebAuthn approver" };
   if (outcome.decision === "session" && !req.noCache) {
@@ -430,6 +438,7 @@ async function viaMeshPeer(
   code: string,
   timeoutMs: number,
   biometry: boolean,
+  signal?: AbortSignal,
 ): Promise<ApprovalResult | null> {
   const sessionGrant = req.sessionGrant !== false;
   const outcome = await requestMeshPeerApproval(
@@ -442,6 +451,7 @@ async function viaMeshPeer(
       biometry,
     },
     timeoutMs,
+    signal,
   );
   if (!outcome) return null;
   if (outcome.decision === "session" && !req.noCache) {
@@ -454,6 +464,54 @@ async function viaMeshPeer(
     via: outcome.via === "biometry" ? "biometry" : outcome.via === "dialog" ? "dialog" : "none",
     ...(outcome.note ? { note: outcome.note } : {}),
   };
+}
+
+/**
+ * Race a paired phone/passkey AND any reachable trusted computer simultaneously:
+ * whichever human touches Fingerprint or Touch ID first wins immediately, and
+ * the other device's pending prompt is cleanly cancelled.
+ */
+async function viaPhoneAndMeshPeer(
+  hushDir: string,
+  req: ApprovalRequest,
+  code: string,
+  timeoutMs: number,
+  biometry: boolean,
+): Promise<ApprovalResult> {
+  const ac = new AbortController();
+  const isDecisive = (r: ApprovalResult | null): boolean =>
+    Boolean(r && (r.decision === "once" || r.decision === "session" || (r.decision === "deny" && r.via !== "none")));
+
+  return new Promise<ApprovalResult>((resolve) => {
+    let finished = false;
+    let remaining = 2;
+    let fallback: ApprovalResult | null = null;
+
+    const settle = (res: ApprovalResult) => {
+      if (finished) return;
+      finished = true;
+      ac.abort();
+      resolve(res);
+    };
+
+    const onOne = (res: ApprovalResult | null) => {
+      if (finished) return;
+      if (res && isDecisive(res)) {
+        settle(res);
+        return;
+      }
+      if (res && (!fallback || (fallback.decision !== "timeout" && res.decision === "timeout"))) {
+        fallback = res;
+      }
+      remaining--;
+      if (remaining === 0) {
+        settle(fallback ?? { decision: "deny", code, cached: false, via: "none", note: "no paired approver answered" });
+      }
+    };
+
+    void viaWebAuthn(hushDir, req, code, timeoutMs, ac.signal).then(onOne, () => onOne(null));
+    void viaMeshPeer(hushDir, req, code, timeoutMs, biometry, ac.signal).then(onOne, () => onOne(null));
+  });
 }
 
 /**

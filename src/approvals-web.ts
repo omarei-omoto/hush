@@ -36,9 +36,12 @@ import {
   matchWebAuthnDeviceByToken,
   saveWebAuthnDevice,
   updateWebAuthnSignCount,
+  verifyNativeAssertion,
+  verifyNativeRegistration,
   verifyWebAuthnAssertion,
   verifyWebAuthnRegistration,
   webAuthnDevicesFor,
+  type MobileApproverKind,
   type WebAuthnDevice,
 } from "./webauthn.ts";
 
@@ -67,8 +70,27 @@ export interface WebAuthnHubEvent {
 export interface WebAuthnHubOptions {
   rpId: string;
   origin: string;
+  hostName?: string;
+  getUrls?: () => string[];
+  getMeshStatus?: () => Promise<Record<string, unknown>>;
+  onNativeUnlock?: (
+    deviceName: string,
+    ttlSeconds: number,
+  ) => Promise<
+    | { ok: true; expiresAt: number; remainingMs: number; notified: string[]; unreachable: string[] }
+    | { ok: false; reason: string }
+  >;
+  onNativeLock?: (deviceName: string) => Promise<{ locked: true; notified: string[] }>;
   notifyUrl?: string;
   onEvent?: (e: WebAuthnHubEvent) => void;
+}
+
+interface PendingUnlockChallenge {
+  id: string;
+  deviceId: string;
+  challenge: string;
+  ttlSeconds: number;
+  expires: number;
 }
 
 interface PendingPairing {
@@ -195,9 +217,10 @@ function writeSse(res: ServerResponse, event: string, data: unknown): void {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function publicPending(p: PendingApproval) {
+function publicPending(p: PendingApproval, hostName: string) {
   return {
     id: p.id,
+    hostName,
     action: p.action,
     summary: p.summary,
     detail: p.detail,
@@ -208,22 +231,51 @@ function publicPending(p: PendingApproval) {
   };
 }
 
+const isNativeKind = (kind?: MobileApproverKind): boolean => kind === "native-android" || kind === "native-ios";
+
 // ------------------------------------------------------------------ WebAuthnHub
 
 export class WebAuthnHub {
   readonly rpId: string;
   readonly origin: string;
+  readonly hostName: string;
+  private readonly getUrls?: () => string[];
+  private readonly getMeshStatus?: () => Promise<Record<string, unknown>>;
+  private readonly onNativeUnlock?: WebAuthnHubOptions["onNativeUnlock"];
+  private readonly onNativeLock?: WebAuthnHubOptions["onNativeLock"];
   private readonly notifyUrl?: string;
   private readonly onEvent?: (e: WebAuthnHubEvent) => void;
   private readonly pairings = new Map<string, PendingPairing>();
   private readonly pending = new Map<string, PendingApproval>();
+  private readonly unlockChallenges = new Map<string, PendingUnlockChallenge>();
   private readonly clients = new Set<SseClient>();
 
   constructor(opts: WebAuthnHubOptions) {
     this.rpId = opts.rpId;
     this.origin = opts.origin;
+    this.hostName = opts.hostName ?? (hostname().replace(/\.local$/i, "").split(".")[0] || "this-device");
+    this.getUrls = opts.getUrls;
+    this.getMeshStatus = opts.getMeshStatus;
+    this.onNativeUnlock = opts.onNativeUnlock;
+    this.onNativeLock = opts.onNativeLock;
     this.notifyUrl = opts.notifyUrl ? checkNotifyUrl(opts.notifyUrl) : loadNotifyUrl();
     this.onEvent = opts.onEvent;
+  }
+
+  private advertisedUrls(): string[] {
+    const raw = this.getUrls?.() ?? [];
+    const list = raw.length ? [...raw] : [this.origin];
+    if (!list.includes(this.origin)) list.unshift(this.origin);
+    return [...new Set(list)];
+  }
+
+  connectedDeviceCount(approverFor?: string): number {
+    const allowed = new Set(webAuthnDevicesFor(approverFor, this.rpId).map((d) => d.id));
+    let count = 0;
+    for (const c of this.clients) {
+      if (allowed.has(c.deviceId)) count++;
+    }
+    return count;
   }
 
   hasDevices(approverFor?: string): boolean {
@@ -278,10 +330,13 @@ export class WebAuthnHub {
     });
   }
 
-  request(req: WebAuthnApprovalRequest, timeoutMs: number): Promise<WebAuthnApprovalOutcome> {
+  request(req: WebAuthnApprovalRequest, timeoutMs: number, signal?: AbortSignal): Promise<WebAuthnApprovalOutcome> {
     const devices = webAuthnDevicesFor(req.approverFor, this.rpId);
     if (!devices.length) {
       return Promise.resolve({ decision: "deny", via: "none", note: "no paired phone/WebAuthn approver" });
+    }
+    if (signal?.aborted) {
+      return Promise.resolve({ decision: "deny", via: "none", note: "approval request cancelled" });
     }
     const boundedMs = Math.min(Math.max(1000, Number.isFinite(timeoutMs) ? timeoutMs : 120_000), 600_000);
     const id = randomBytes(16).toString("hex");
@@ -319,15 +374,20 @@ export class WebAuthnHub {
       const finish = (outcome: WebAuthnApprovalOutcome) => {
         if (!this.pending.delete(id)) return;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         for (const c of this.clients) {
           if (allowedDeviceIds.has(c.deviceId)) writeSse(c.res, "resolved", { id, decision: outcome.decision });
         }
         resolve(outcome);
       };
+      const onAbort = () => {
+        finish({ decision: "deny", via: "none", note: "approval answered elsewhere or cancelled" });
+      };
       const timer = setTimeout(() => {
         finish({ decision: "timeout", via: "none", note: "timed out waiting for phone/WebAuthn approval" });
       }, boundedMs);
       timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
 
       const item: PendingApproval = {
         id,
@@ -346,7 +406,7 @@ export class WebAuthnHub {
       this.pending.set(id, item);
       this.onEvent?.({ kind: "request", detail: `${req.summary} [${req.code}]` });
 
-      const payload = publicPending(item);
+      const payload = publicPending(item, this.hostName);
       for (const c of this.clients) {
         if (allowedDeviceIds.has(c.deviceId)) writeSse(c.res, "approval", payload);
       }
@@ -444,10 +504,82 @@ export class WebAuthnHub {
       sendJson(res, 200, {
         rpId: this.rpId,
         rpName: "hush",
+        hostName: this.hostName,
+        urls: this.advertisedUrls(),
         challenge: pairing.challenge,
         userId: pairing.userId,
         defaultName: pairing.defaultName,
         expires: pairing.expires,
+      });
+      return true;
+    }
+
+    if (route === "/approve/register-native" && req.method === "POST") {
+      if (req.headers.origin) {
+        sendJson(res, 403, { error: "native registration does not accept browser Origin headers" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = parseJson(await readBody(req));
+      } catch {
+        sendJson(res, 400, { error: "invalid JSON" });
+        return true;
+      }
+      const token = typeof body?.token === "string" ? body.token : "";
+      const pairing = this.findPairing(token);
+      if (!pairing) {
+        sendJson(res, 404, { error: "pairing link expired or already used" });
+        return true;
+      }
+      const publicKey = typeof body.publicKey === "string" ? body.publicKey : "";
+      const signature = typeof body.signature === "string" ? body.signature : "";
+      const verified = verifyNativeRegistration({
+        publicKey,
+        signature,
+        expectedChallenge: pairing.challenge,
+        expectedRpId: this.rpId,
+      });
+      if (!verified.ok) {
+        this.onEvent?.({ kind: "rejected", detail: `native registration rejected: ${verified.reason}` });
+        sendJson(res, 400, { error: verified.reason });
+        return true;
+      }
+
+      this.pairings.delete(pairing.token);
+      const rawName = typeof body.name === "string" ? body.name.replace(/[^\w .@'-]/g, "").trim().slice(0, 40) : "";
+      const deviceName = rawName || pairing.defaultName;
+      const platformRaw = typeof body.platform === "string" ? body.platform.toLowerCase() : "android";
+      const kind: MobileApproverKind = platformRaw === "ios" ? "native-ios" : "native-android";
+      const credentialId = `native_${randomBytes(16).toString("base64url")}`;
+      const deviceToken = randomBytes(32).toString("base64url");
+      const device: WebAuthnDevice = {
+        id: credentialId,
+        name: deviceName,
+        kind,
+        rpId: this.rpId,
+        origin: this.origin,
+        publicKey: verified.publicKey,
+        signCount: 0,
+        tokenHash: hashDeviceToken(deviceToken),
+        pairedAt: new Date().toISOString(),
+        ...(pairing.forLogins.length ? { for: pairing.forLogins } : {}),
+      };
+      saveWebAuthnDevice(device);
+      this.onEvent?.({
+        kind: "paired",
+        device: device.name,
+        detail: `paired ${kind === "native-ios" ? "iOS" : "Android"} app (${device.id.slice(0, 14)}…)`,
+      });
+      pairing.resolve?.(device);
+      sendJson(res, 200, {
+        ok: true,
+        credentialId: device.id,
+        deviceName: device.name,
+        deviceToken,
+        rpId: this.rpId,
+        hostName: this.hostName,
+        urls: this.advertisedUrls(),
       });
       return true;
     }
@@ -539,10 +671,16 @@ export class WebAuthnHub {
       req.on("close", cleanup);
       res.on("close", cleanup);
 
-      writeSse(res, "hello", { deviceName: device.name, credentialId: device.id, rpId: this.rpId });
+      writeSse(res, "hello", {
+        deviceName: device.name,
+        credentialId: device.id,
+        rpId: this.rpId,
+        hostName: this.hostName,
+        urls: this.advertisedUrls(),
+      });
       for (const item of this.pending.values()) {
         if (item.allowedDeviceIds.has(device.id) && item.expires > Date.now()) {
-          writeSse(res, "approval", publicPending(item));
+          writeSse(res, "approval", publicPending(item, this.hostName));
         }
       }
       return true;
@@ -592,6 +730,33 @@ export class WebAuthnHub {
         sendJson(res, 403, { error: "credentialId does not match paired device" });
         return true;
       }
+      if (isNativeKind(device.kind)) {
+        if (req.headers.origin) {
+          sendJson(res, 403, { error: "native approval does not accept browser Origin headers" });
+          return true;
+        }
+        const verified = verifyNativeAssertion({
+          publicKey: device.publicKey,
+          signature: typeof body.nativeSignature === "string" ? body.nativeSignature : "",
+          expectedChallenge,
+          expectedRpId: this.rpId,
+        });
+        if (!verified.ok) {
+          this.onEvent?.({ kind: "rejected", device: device.name, detail: verified.reason });
+          sendJson(res, 403, { error: verified.reason });
+          return true;
+        }
+        const label = device.kind === "native-ios" ? "iOS Biometrics" : "Android Fingerprint";
+        this.onEvent?.({ kind: "answered", device: device.name, detail: `${decision} (${label})` });
+        item.resolve({
+          decision,
+          via: "biometry",
+          device: device.name,
+          note: `approved on ${device.name} (${label})`,
+        });
+        sendJson(res, 200, { ok: true, decision });
+        return true;
+      }
       const verified = verifyWebAuthnAssertion({
         clientDataJSON: typeof body.clientDataJSON === "string" ? body.clientDataJSON : "",
         authenticatorData: typeof body.authenticatorData === "string" ? body.authenticatorData : "",
@@ -619,6 +784,165 @@ export class WebAuthnHub {
       return true;
     }
 
+    if (route === "/approve/status" && req.method === "GET") {
+      const device = matchWebAuthnDeviceByToken(bearerToken(req), this.rpId);
+      if (!device) {
+        sendJson(res, 401, { error: "not paired on this device" });
+        return true;
+      }
+      const base = this.getMeshStatus ? await this.getMeshStatus() : {};
+      sendJson(res, 200, {
+        ok: true,
+        hostName: this.hostName,
+        rpId: this.rpId,
+        deviceName: device.name,
+        urls: this.advertisedUrls(),
+        connectedPhones: this.connectedDeviceCount(),
+        pendingCount: [...this.pending.values()].filter((p) => p.allowedDeviceIds.has(device.id) && p.expires > Date.now()).length,
+        ...base,
+      });
+      return true;
+    }
+
+    if (route === "/approve/unlock/challenge" && req.method === "POST") {
+      if (req.headers.origin) {
+        sendJson(res, 403, { error: "browser Origin headers are refused" });
+        return true;
+      }
+      const device = matchWebAuthnDeviceByToken(bearerToken(req), this.rpId);
+      if (!device || !isNativeKind(device.kind)) {
+        sendJson(res, 401, { error: "not paired as a native biometric approver" });
+        return true;
+      }
+      if (!this.onNativeUnlock) {
+        sendJson(res, 501, { error: "remote mesh unlock is not enabled on this listener" });
+        return true;
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        const raw = await readBody(req);
+        if (raw.trim()) body = parseJson(raw);
+      } catch {
+        sendJson(res, 400, { error: "invalid JSON" });
+        return true;
+      }
+      const reqTtl = typeof body.ttlSeconds === "number" ? body.ttlSeconds : 900;
+      const ttlSeconds = Math.min(Math.max(60, Math.round(reqTtl)), 3600);
+      const now = Date.now();
+      for (const [k, v] of this.unlockChallenges) {
+        if (v.expires <= now) this.unlockChallenges.delete(k);
+      }
+      while (this.unlockChallenges.size >= 16) {
+        const oldest = this.unlockChallenges.keys().next().value;
+        if (!oldest) break;
+        this.unlockChallenges.delete(oldest);
+      }
+      const challengeId = randomBytes(16).toString("hex");
+      const challenge = randomBytes(32).toString("base64url");
+      const expires = now + 60_000;
+      this.unlockChallenges.set(challengeId, { id: challengeId, deviceId: device.id, challenge, ttlSeconds, expires });
+      sendJson(res, 200, { ok: true, challengeId, challenge, ttlSeconds, expires, rpId: this.rpId });
+      return true;
+    }
+
+    if (route === "/approve/unlock" && req.method === "POST") {
+      if (req.headers.origin) {
+        sendJson(res, 403, { error: "browser Origin headers are refused" });
+        return true;
+      }
+      const device = matchWebAuthnDeviceByToken(bearerToken(req), this.rpId);
+      if (!device || !isNativeKind(device.kind)) {
+        sendJson(res, 401, { error: "not paired as a native biometric approver" });
+        return true;
+      }
+      if (!this.onNativeUnlock) {
+        sendJson(res, 501, { error: "remote mesh unlock is not enabled on this listener" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = parseJson(await readBody(req));
+      } catch {
+        sendJson(res, 400, { error: "invalid JSON" });
+        return true;
+      }
+      const challengeId = typeof body.challengeId === "string" ? body.challengeId : "";
+      const credentialId = typeof body.credentialId === "string" ? body.credentialId : "";
+      const entry = this.unlockChallenges.get(challengeId);
+      if (!entry || entry.expires <= Date.now() || !safeEqual(entry.deviceId, device.id)) {
+        this.unlockChallenges.delete(challengeId);
+        sendJson(res, 404, { error: "unlock challenge expired or invalid" });
+        return true;
+      }
+      if (!safeEqual(credentialId, device.id)) {
+        sendJson(res, 403, { error: "credentialId does not match paired device" });
+        return true;
+      }
+      // Single-use challenge: burn before verification attempt completes.
+      this.unlockChallenges.delete(challengeId);
+      const verified = verifyNativeAssertion({
+        publicKey: device.publicKey,
+        signature: typeof body.nativeSignature === "string" ? body.nativeSignature : "",
+        expectedChallenge: `${entry.challenge}\n${entry.ttlSeconds}`,
+        expectedRpId: this.rpId,
+        domain: "hush/native-unlock/v1",
+      });
+      if (!verified.ok) {
+        this.onEvent?.({ kind: "rejected", device: device.name, detail: `unlock rejected: ${verified.reason}` });
+        sendJson(res, 403, { error: verified.reason });
+        return true;
+      }
+      const result = await this.onNativeUnlock(device.name, entry.ttlSeconds);
+      if (!result.ok) {
+        sendJson(res, 400, { error: result.reason });
+        return true;
+      }
+      this.onEvent?.({ kind: "answered", device: device.name, detail: `unlocked mesh for ${Math.round(entry.ttlSeconds / 60)}m` });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (route === "/approve/lock" && req.method === "POST") {
+      const device = matchWebAuthnDeviceByToken(bearerToken(req), this.rpId);
+      if (!device) {
+        sendJson(res, 401, { error: "not paired on this device" });
+        return true;
+      }
+      if (!this.onNativeLock) {
+        sendJson(res, 501, { error: "remote mesh lock is not enabled on this listener" });
+        return true;
+      }
+      const result = await this.onNativeLock(device.name);
+      this.onEvent?.({ kind: "answered", device: device.name, detail: "locked all mesh devices" });
+      sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+
+    if (route === "/approve/test" && req.method === "POST") {
+      const device = matchWebAuthnDeviceByToken(bearerToken(req), this.rpId);
+      if (!device) {
+        sendJson(res, 401, { error: "not paired on this device" });
+        return true;
+      }
+      const code = String(1000 + (randomBytes(2).readUInt16BE(0) % 9000));
+      void this.request(
+        {
+          action: "test",
+          summary: `Test fingerprint prompt from ${this.hostName}`,
+          detail: [
+            `Host:  ${this.hostName}`,
+            `Device:  ${device.name}`,
+            "Zero secrets touched — verifies instant biometric approval.",
+          ],
+          code,
+          ttlSeconds: null,
+        },
+        45_000,
+      );
+      sendJson(res, 200, { ok: true, code });
+      return true;
+    }
+
     sendJson(res, 404, { error: "not found" });
     return true;
   }
@@ -626,6 +950,7 @@ export class WebAuthnHub {
   close(): void {
     for (const p of this.pairings.values()) p.resolve?.(null);
     this.pairings.clear();
+    this.unlockChallenges.clear();
     for (const item of this.pending.values()) {
       clearTimeout(item.timer);
       item.resolve({ decision: "deny", via: "none", note: "approval hub stopped" });
@@ -728,6 +1053,10 @@ export async function startLocalWebAuthnBridge(hub: WebAuthnHub): Promise<{ clos
       }
       const body = parseJson(await readBody(req)) as Record<string, unknown>;
       const timeoutMs = Math.min(Math.max(1000, Number(body.timeoutMs ?? 120_000) || 120_000), 600_000);
+      const ac = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) ac.abort();
+      });
       const outcome = await hub.request(
         {
           action: String(body.action ?? "run"),
@@ -738,8 +1067,9 @@ export async function startLocalWebAuthnBridge(hub: WebAuthnHub): Promise<{ clos
           ...(typeof body.approverFor === "string" ? { approverFor: body.approverFor } : {}),
         },
         timeoutMs,
+        ac.signal,
       );
-      sendJson(res, 200, outcome);
+      if (!res.writableEnded) sendJson(res, 200, outcome);
     } catch (e) {
       sendJson(res, 500, { error: (e as Error).message });
     }
@@ -814,15 +1144,24 @@ export function webAuthnHasDedicatedApprover(approverFor: string): boolean {
 export async function requestWebAuthnApproval(
   req: WebAuthnApprovalRequest,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<WebAuthnApprovalOutcome | null> {
+  if (signal?.aborted) return null;
   if (activeHub && activeHub.hasDevices(req.approverFor)) {
-    return activeHub.request(req, timeoutMs);
+    return activeHub.request(req, timeoutMs, signal);
   }
   const bridge = readBridgeInfo();
   if (!bridge || !webAuthnDevicesFor(req.approverFor, bridge.rpId).length) return null;
 
   const payload = JSON.stringify({ ...req, timeoutMs });
   return new Promise((resolve) => {
+    let settled = false;
+    const done = (out: WebAuthnApprovalOutcome | null) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve(out);
+    };
     const r = httpRequest(
       {
         ...(bridge.socketPath ? { socketPath: bridge.socketPath } : { host: "127.0.0.1", port: bridge.port }),
@@ -848,21 +1187,26 @@ export async function requestWebAuthnApproval(
                 parsed.decision === "deny" ||
                 parsed.decision === "timeout")
             ) {
-              resolve(parsed);
+              done(parsed);
             } else {
-              resolve({ decision: "deny", via: "none", note: "local WebAuthn approval listener refused request" });
+              done({ decision: "deny", via: "none", note: "local WebAuthn approval listener refused request" });
             }
           } catch {
-            resolve({ decision: "deny", via: "none", note: "invalid response from local WebAuthn listener" });
+            done({ decision: "deny", via: "none", note: "invalid response from local WebAuthn listener" });
           }
         });
       },
     );
+    const onAbort = () => {
+      r.destroy();
+      done(null);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     r.on("timeout", () => {
       r.destroy();
-      resolve({ decision: "timeout", via: "none", note: "timed out waiting for phone/WebAuthn approval" });
+      done({ decision: "timeout", via: "none", note: "timed out waiting for phone/WebAuthn approval" });
     });
-    r.on("error", () => resolve(null));
+    r.on("error", () => done(null));
     r.end(payload);
   });
 }
@@ -937,7 +1281,7 @@ function renderApprovalsPwa(rpId: string): string {
     const setStatus = (text, live) => { statusEl.textContent = text; statusEl.className = "pill" + (live ? " live" : ""); };
 
     function pairTokenFromHash() {
-      const m = /^#pair=([A-Za-z0-9_-]+)$/.exec(location.hash || "");
+      const m = /^#pair=([A-Za-z0-9_-]+)(?:&|$)/.exec(location.hash || "");
       return m ? m[1] : null;
     }
 

@@ -31,7 +31,7 @@ const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 // Everything a test might poke, saved and restored around every test so one
 // test's DISPLAY or FAKE_EXIT can never leak into the next.
 const ENV_KEYS = [
-  "PATH", "HUSH_NO_DIALOG", "DISPLAY", "WAYLAND_DISPLAY",
+  "PATH", "HUSH_HOME", "HUSH_NO_DIALOG", "DISPLAY", "WAYLAND_DISPLAY",
   "FAKE_ARGV_LOG", "FAKE_EXIT", "FAKE_STDOUT", "FAKE_STDERR", "FAKE_SLEEP",
   "FAKE_CALL_COUNT", "FAKE_GIVE_UP_TIMES",
 ] as const;
@@ -90,6 +90,7 @@ beforeEach(() => {
 
   dir = mkdtempSync(join(tmpdir(), "hush-approval-"));
   argvLog = join(dir, "argv.log");
+  process.env.HUSH_HOME = join(dir, "hush-home");
   process.env.PATH = `${FIXTURES}:${process.env.PATH ?? ""}`;
   process.env.FAKE_ARGV_LOG = argvLog;
   clearApprovalCache();

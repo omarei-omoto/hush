@@ -1,6 +1,6 @@
 {
   "name": "@omarei/hush",
-  "version": "0.15.3",
+  "version": "0.15.4",
   "description": "Envelope-encrypted team secrets your AI agent can use but never read. Zero dependencies, zero servers — your git repo is the backend.",
   "keywords": [
     "secrets",
@@ -60,7 +60,7 @@
     "build": "tsc -p tsconfig.build.json",
     "build:check": "node scripts/check-reproducible.mjs",
     "prepack": "node scripts/check-pack.mjs && npm run build",
-    "version": "node scripts/sync-version.mjs && git add src/version.ts server.json"
+    "version": "node scripts/sync-version.mjs && git add src/version.ts server.json android/app/build.gradle.kts"
   },
   "publishConfig": {
     "access": "public",

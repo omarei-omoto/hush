@@ -189,7 +189,7 @@ function coseP256ToRaw(cose: unknown): Uint8Array {
   return raw;
 }
 
-function p256KeyObject(raw65: Uint8Array) {
+export function p256KeyObject(raw65: Uint8Array) {
   if (raw65.length !== 65 || raw65[0] !== 0x04) throw new Error("invalid uncompressed P-256 public key");
   const spki = Buffer.concat([P256_SPKI_PREFIX, raw65]);
   return createPublicKey({ key: spki, format: "der", type: "spki" });
@@ -340,6 +340,69 @@ export function verifyWebAuthnAssertion(input: AssertionInput): AssertionResult 
   }
 }
 
+// ------------------------------------------------------------------ Native Hardware Keystore (Android / iOS) Verification
+
+export interface NativeRegistrationInput {
+  /** Base64url 65-byte uncompressed NIST P-256 public key (0x04 || x || y). */
+  publicKey: string;
+  /** Base64url ASN.1 DER ECDSA-SHA256 signature over `hush/native-register/v1\n<rpId>\n<challenge>`. */
+  signature: string;
+  expectedChallenge: string;
+  expectedRpId: string;
+}
+
+export type NativeRegistrationResult =
+  | { ok: true; publicKey: string }
+  | { ok: false; reason: string };
+
+export function verifyNativeRegistration(input: NativeRegistrationInput): NativeRegistrationResult {
+  try {
+    const rawPub = fromBase64Url(input.publicKey);
+    const sigBytes = fromBase64Url(input.signature);
+    if (sigBytes.length < 8 || sigBytes.length > 128) {
+      return { ok: false, reason: "invalid ECDSA signature length" };
+    }
+    const keyObj = p256KeyObject(rawPub);
+    const payload = Buffer.from(`hush/native-register/v1\n${input.expectedRpId}\n${input.expectedChallenge}`, "utf8");
+    const valid = cryptoVerify("sha256", payload, keyObj, sigBytes);
+    if (!valid) return { ok: false, reason: "native hardware key proof-of-possession signature failed" };
+    return { ok: true, publicKey: rawPub.toString("base64url") };
+  } catch (e) {
+    return { ok: false, reason: (e as Error).message };
+  }
+}
+
+export interface NativeAssertionInput {
+  /** Base64url 65-byte uncompressed NIST P-256 public key stored at pairing. */
+  publicKey: string;
+  /** Base64url ASN.1 DER ECDSA-SHA256 signature from hardware biometric keystore. */
+  signature: string;
+  expectedChallenge: string;
+  expectedRpId: string;
+  /** Domain separation tag (defaults to "hush/native-approval/v1"). */
+  domain?: string;
+}
+
+export type NativeAssertionResult = { ok: true } | { ok: false; reason: string };
+
+export function verifyNativeAssertion(input: NativeAssertionInput): NativeAssertionResult {
+  try {
+    const rawPub = fromBase64Url(input.publicKey);
+    const sigBytes = fromBase64Url(input.signature);
+    if (sigBytes.length < 8 || sigBytes.length > 128) {
+      return { ok: false, reason: "invalid ECDSA signature length" };
+    }
+    const keyObj = p256KeyObject(rawPub);
+    const domain = input.domain ?? "hush/native-approval/v1";
+    const payload = Buffer.from(`${domain}\n${input.expectedRpId}\n${input.expectedChallenge}`, "utf8");
+    const valid = cryptoVerify("sha256", payload, keyObj, sigBytes);
+    if (!valid) return { ok: false, reason: "native biometric ECDSA signature verification failed" };
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, reason: (e as Error).message };
+  }
+}
+
 // ------------------------------------------------------------------ Challenge Binding
 
 export interface ApprovalChallengeInput {
@@ -377,11 +440,15 @@ export function approvalChallenge(p: ApprovalChallengeInput): string {
 
 // ------------------------------------------------------------------ Device Store (~/.hush/webauthn-devices.json)
 
+export type MobileApproverKind = "webauthn" | "native-android" | "native-ios";
+
 export interface WebAuthnDevice {
-  /** Base64url credentialId returned by the authenticator. */
+  /** Base64url credentialId returned by the authenticator (or `native_...` for native keystore apps). */
   id: string;
-  /** Human-readable device label, e.g. "Omar's iPhone" or "MacBook Pro". */
+  /** Human-readable device label, e.g. "Omar's Pixel" or "MacBook Pro". */
   name: string;
+  /** Authenticator kind; omitted defaults to browser/OS WebAuthn passkey. */
+  kind?: MobileApproverKind;
   /** Relying Party ID (tailnet DNS name or "localhost"). */
   rpId: string;
   /** Exact origin ("https://host.ts.net:8789" or "http://localhost:8789"). */
@@ -390,7 +457,7 @@ export interface WebAuthnDevice {
   publicKey: string;
   signCount: number;
   aaguid?: string;
-  /** SHA-256 hex digest of the per-device PWA bearer token (for SSE & Deny). */
+  /** SHA-256 hex digest of the per-device bearer token (for SSE, status, & Deny). */
   tokenHash: string;
   pairedAt: string;
   /** Optional Tailnet logins this device answers broker requests for. */

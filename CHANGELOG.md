@@ -2,6 +2,23 @@
 
 All notable changes to hush. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [semver](https://semver.org). Pre-1.0, minor versions may break things — each entry says so when it does.
 
+## 0.15.1 — 2026-12-16
+
+Nothing breaks for existing vaults or paired devices; upgrade on both machines and run `hush devices pair` / `hush devices join` with zero port flags.
+
+### Fixed
+
+- **Global npm background daemons (`hush devices serve --install`, `hush approvals listen --install`):** resolved extensionless global npm bin symlinks (such as `/opt/homebrew/bin/hush`) to their real `.js` entry script and preferred stable `PATH` Node symlinks over versioned Homebrew Cellar paths, fixing `Cannot find module '/devices'` crash loops on npm installs. `--install` now also verifies the daemon actually boots and prints the error log if startup fails.
+- **Zero-config port selection & daemon control bridge:** `DeviceMeshServer` probes local ports before binding so colliding services (such as another app on `8790`) are skipped automatically without needing `--port`, remembering the chosen port in `mesh-state.json`. A loopback-only owner-authenticated control bridge (`~/.hush/mesh-control.json`, `0600`) lets `hush devices pair`, `hush devices join`, and `hush ui → Devices` auto-start and share the running background daemon without `--uninstall` or port conflicts, and unwraps `fetch` cause errors into clear diagnostics.
+
+### Added
+
+- **Multi-transport auto-failover across LAN, Tailscale, ZeroTier, Twingate, WireGuard & custom HTTPS tunnels:**
+  - Dual-listener resilience by default: serves Tailnet HTTPS alongside a companion E2E-encrypted (`hush/mesh-box/v1` + Ed25519) HTTP listener across all LAN, ZeroTier (`zt*`), WireGuard (`wg*`/`utun*`), and Twingate interfaces (`--tailnet-only` or `hush devices policy --tailnet-only on` opts into strict Tailscale-only lockdown).
+  - Smart failover ordering: connects via Tailnet first when Tailscale is active on both machines and falls back to LAN/overlay automatically if Tailscale is turned off; connects via LAN first when Tailscale is unavailable, then overlays (`*.local`, `*.internal`, `*.zt`, `*.twingate`), then custom HTTPS tunnels.
+  - Signed peer URL self-healing (`POST /mesh/announce` + `peerUrls` exchange on join/sync) so port or network changes propagate automatically across paired devices.
+  - Explicit custom HTTPS tunnel support (`--tunnel <https://...>` / `hush devices policy --tunnel <https://...|off>`) for Cloudflare Tunnel, Twingate HTTPS, ngrok, and reverse proxies while enforcing HTTPS-only and blocking cloud metadata/SSRF hosts.
+
 ## 0.15.0 — 2026-12-15
 
 Nothing breaks for existing `hush/v3` or `hush/v4` vaults. Global Trusted Devices and per-set API host allowlists (`--only-hosts`) are opt-in.

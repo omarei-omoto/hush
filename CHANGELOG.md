@@ -2,7 +2,7 @@
 
 All notable changes to hush. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [semver](https://semver.org). Pre-1.0, minor versions may break things — each entry says so when it does.
 
-## 0.15.1 — 2026-12-16
+## 0.15.2 — 2026-12-16
 
 Nothing breaks for existing vaults or paired devices; upgrade on both machines and run `hush devices pair` / `hush devices join` with zero port flags.
 

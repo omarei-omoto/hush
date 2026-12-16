@@ -2,6 +2,21 @@
 
 All notable changes to hush. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [semver](https://semver.org). Pre-1.0, minor versions may break things — each entry says so when it does.
 
+## 0.15.3 — 2026-12-16
+
+Nothing breaks for existing vaults or paired devices; upgrade on both machines for live cryptographic sync status, self-healing port rediscovery, and guided troubleshooting.
+
+### Added
+
+- **Live cryptographic sync status (`hush devices` & `hush ui → Devices`):** computes a zero-secret deterministic SHA-256 fingerprint of your encrypted global library (never decrypts values or leaks key names) and probes paired computers in parallel so both CLI and UI immediately show **`In sync`**, **`Out of sync`** (with exact key-count diff + 1-click **Sync now**), **`Needs connection`**, or **`Offline`** — along with active transport (`Tailnet`, `LAN`, `Overlay`, `Tunnel`), latency, and plain-English **What to do next** guidance.
+- **Self-healing cryptographic port rediscovery:** when a paired computer reboots onto a different auto-selected port (`8790–8805`), `meshFetchPeer` automatically probes the peer's already-pinned private/Tailnet hosts, verifies `res.spk === peer.spk`, updates `trusted-devices.json`, and completes sync/unlock without manual intervention.
+- **Automatic startup catch-up sync:** when `hush devices serve` boots or wakes up, it announces its live endpoints and automatically pulls/pushes any global library changes made while offline.
+
+### Fixed
+
+- **Legacy v0.15.0 Tailnet-to-LAN failover & macOS cold Tailscale `whois` timeouts:** increased per-endpoint probe/broadcast timeouts from `1.5–2.5s` to `3.5–4.5s` (macOS Tailscale app `whois` cold calls take ~2s), kept trying remaining endpoints if a fallback returns `403`, and automatically upgraded legacy `scope: "tailnet"` peers to `"auto"` when `--tailnet-only` is not enabled.
+- **Forgiving pairing paste:** `decodePairingCode()` now extracts the `hushdev1:...` token automatically if a user pastes the entire `hush devices join hushdev1:...` command or quotes into `hush ui → Join with code`.
+
 ## 0.15.2 — 2026-12-16
 
 Nothing breaks for existing vaults or paired devices; upgrade on both machines and run `hush devices pair` / `hush devices join` with zero port flags.

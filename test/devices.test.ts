@@ -6,7 +6,8 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,32 +15,41 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { encodeSecret, encodeSpk, encodePub, generateIdentity, generatePqIdentity, encodePqSecret } from "../src/crypto.ts";
 import {
   DEFAULT_MESH_PORT,
+  DeviceMeshServer,
   MAX_UNLOCK_TTL_SECONDS,
   activeMeshUnlock,
+  assertPeerUrl,
   assertPrivatePeerUrl,
   classifyRemoteIp,
   decodePairingCode,
   defaultDeviceName,
+  detectAllPrivateIPv4s,
   detectLanIPv4,
+  devicesOverview,
   encodePairingCode,
   hasMeshPeerApprovers,
   issueMeshUnlockGrant,
   joinDeviceMesh,
+  loadMeshState,
   lockMeshDevices,
   meshDeviceId,
   meshSigner,
   meshTransportKey,
   openMeshEnvelope,
+  orderedPeerUrls,
   pairingSafetyCode,
   preferredVaultPubKey,
+  probeLocalMeshControl,
   qrToSvgDataUri,
   removeTrustedDeviceRecord,
+  requestLocalControlPairing,
   requestMeshPeerApproval,
   saveTrustedDevice,
   sealMeshEnvelope,
   setMeshNotifyUrl,
   setRequireRemoteUnlock,
   signMeshRequest,
+  stopLocalControlPairing,
   syncWithDevices,
   triggerBackgroundMeshSync,
   verifyMeshRequest,
@@ -48,7 +58,13 @@ import {
 import { clearApprovalCache, requestApproval } from "../src/approval.ts";
 import { globalVaultPath, openGlobal } from "../src/library.ts";
 import { Vault } from "../src/vault.ts";
-import { installDevicesDaemon, uninstallDevicesDaemon, DEVICES_LAUNCHD_LABEL, DEVICES_SYSTEMD_SERVICE } from "../src/daemon.ts";
+import {
+  installDevicesDaemon,
+  resolveHushInvocation,
+  uninstallDevicesDaemon,
+  DEVICES_LAUNCHD_LABEL,
+  DEVICES_SYSTEMD_SERVICE,
+} from "../src/daemon.ts";
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "cli.ts");
 
@@ -738,6 +754,18 @@ describe("trusted devices — CLI and background daemon templates", () => {
       assert.equal(run("devices", "policy", "--remote-unlock", "off", "--notify-url", "off").status, 0);
       const showOff = run("devices", "policy");
       assert.match(showOff.stdout, /requireRemoteUnlock:\s*off/);
+
+      assert.equal(
+        run("devices", "policy", "--tailnet-only", "on", "--tunnel", "https://hush-demo.trycloudflare.com/extra").status,
+        0,
+      );
+      const showNet = run("devices", "policy");
+      assert.match(showNet.stdout, /tailnetOnly:\s*on/);
+      assert.match(showNet.stdout, /https:\/\/hush-demo\.trycloudflare\.com/);
+      assert.equal(run("devices", "policy", "--tailnet-only", "off", "--tunnel", "off").status, 0);
+      const showReset = run("devices", "policy");
+      assert.match(showReset.stdout, /tailnetOnly:\s*off/);
+      assert.match(showReset.stdout, /tunnelUrl:\s*\(none\)/);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -765,6 +793,334 @@ describe("trusted devices — CLI and background daemon templates", () => {
       assert.equal(uninstallDevicesDaemon({ home: fakeHome, os: "linux", dryRun: true }).removed, true);
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  test("resolveHushInvocation handles extensionless global npm bin symlinks and standalone binaries", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "hush-resolve-inv-"));
+    try {
+      const targetScript = join(tmp, "hush.js");
+      const binLink = join(tmp, "hush");
+      const fakeStandalone = join(tmp, "hush-bin");
+      writeFileSync(targetScript, "#!/usr/bin/env node\n");
+      writeFileSync(fakeStandalone, "binary");
+      symlinkSync(targetScript, binLink);
+
+      // Extensionless global npm symlink (`/opt/homebrew/bin/hush -> .../bin/hush.js`):
+      const npmInv = resolveHushInvocation(["devices", "serve"], { execPath: process.execPath, argv1: binLink });
+      assert.equal(npmInv.program, process.execPath);
+      assert.deepEqual(npmInv.args, [realpathSync(targetScript), "devices", "serve"]);
+
+      // Standalone compiled Bun binary (`/$bunfs/`):
+      const bunInv = resolveHushInvocation(["devices", "serve"], { execPath: fakeStandalone, argv1: "/$bunfs/root/hush" });
+      assert.equal(bunInv.program, fakeStandalone);
+      assert.deepEqual(bunInv.args, ["devices", "serve"]);
+
+      // Standalone compiled binary where argv[1] equals execPath:
+      const selfInv = resolveHushInvocation(["devices", "serve"], { execPath: fakeStandalone, argv1: fakeStandalone });
+      assert.equal(selfInv.program, fakeStandalone);
+      assert.deepEqual(selfInv.args, ["devices", "serve"]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("DeviceMeshServer auto-skips occupied ports and persists preferredPort without --port", async () => {
+    const home = mkdtempSync(join(tmpdir(), "hush-dev-autoport-"));
+    const id = generateIdentity();
+    const blocker = createTcpServer();
+    let mesh: DeviceMeshServer | null = null;
+    try {
+      await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", () => resolve()));
+      const busyPort = (blocker.address() as { port: number }).port;
+      writeFileSync(join(home, "mesh-state.json"), JSON.stringify({ revoked: [], preferredPort: busyPort }) + "\n");
+
+      await withMachineEnv({ home, identity: encodeSecret(id) }, async () => {
+        mesh = new DeviceMeshServer({ host: "127.0.0.1", noTls: true });
+        await mesh.listen();
+        assert.notEqual(mesh.port, busyPort);
+        assert.ok(mesh.port > 0);
+        assert.equal(loadMeshState().preferredPort, mesh.port);
+      });
+    } finally {
+      if (mesh) await withMachineEnv({ home, identity: encodeSecret(id) }, () => mesh!.close());
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("local loopback control bridge lets CLI/UI share a running daemon and self-heal peer URLs via /mesh/announce", async () => {
+    const rootTmp = mkdtempSync(join(tmpdir(), "hush-dev-ctrl-"));
+    const homeA = join(rootTmp, "home-a");
+    const homeB = join(rootTmp, "home-b");
+    mkdirSync(homeA, { recursive: true });
+    mkdirSync(homeB, { recursive: true });
+    const idA = generateIdentity();
+    const idB = generateIdentity();
+    const envA = { home: homeA, identity: encodeSecret(idA) };
+    const envB = { home: homeB, identity: encodeSecret(idB) };
+    const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+    const hostScript = `
+      import { createInterface } from "node:readline";
+      import { DeviceMeshServer, loadTrustedDevices, syncWithDevices } from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "devices.ts")).href)};
+      const server = new DeviceMeshServer({
+        host: "127.0.0.1",
+        port: 0,
+        noTls: true,
+        name: "mac-a",
+        enableControl: true,
+        onApproveJoin: async () => true,
+      });
+      await server.listen();
+      process.stdout.write(JSON.stringify({ ready: true, url: server.url }) + "\\n");
+      const rl = createInterface({ input: process.stdin });
+      for await (const line of rl) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.cmd === "peers") {
+          process.stdout.write(JSON.stringify({ peers: loadTrustedDevices() }) + "\\n");
+        } else if (msg.cmd === "sync") {
+          process.stdout.write(JSON.stringify({ sync: await syncWithDevices() }) + "\\n");
+        } else if (msg.cmd === "close") {
+          await server.close();
+          process.stdout.write(JSON.stringify({ closed: true }) + "\\n");
+          break;
+        }
+      }
+    `;
+
+    const child = spawn(process.execPath, ["--input-type=module", "-e", hostScript], {
+      env: {
+        ...process.env,
+        HUSH_HOME: homeA,
+        HUSH_IDENTITY: encodeSecret(idA),
+        HUSH_NO_KEYCHAIN: "1",
+        HUSH_BIOMETRY: "off",
+        HUSH_NO_DIALOG: "1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const lines: string[] = [];
+    let waiter: ((line: string) => void) | null = null;
+    let buf = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      buf += chunk;
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (waiter) {
+          const fn = waiter;
+          waiter = null;
+          fn(line);
+        } else {
+          lines.push(line);
+        }
+      }
+    });
+    const nextJson = <T>(): Promise<T> =>
+      new Promise<T>((resolve) => {
+        if (lines.length) resolve(JSON.parse(lines.shift()!) as T);
+        else waiter = (l) => resolve(JSON.parse(l) as T);
+      });
+    const rpc = async <T>(cmd: string): Promise<T> => {
+      child.stdin.write(JSON.stringify({ cmd }) + "\n");
+      return nextJson<T>();
+    };
+
+    let serverB: DeviceMeshServer | null = null;
+    try {
+      const ready = await nextJson<{ ready: boolean; url: string }>();
+      assert.equal(ready.ready, true);
+
+      let pairingCode = "";
+      await withMachineEnv(envA, async () => {
+        // Cross-process probe & pairing over loopback control bridge (exact CLI/UI path!)
+        const status = await probeLocalMeshControl();
+        assert.ok(status);
+        assert.equal(status!.meshUrl, ready.url);
+        assert.equal(status!.pairing, null);
+
+        const session = await requestLocalControlPairing(120_000);
+        assert.ok(session?.active);
+        pairingCode = session!.computerCode;
+
+        const view = await devicesOverview();
+        assert.equal(view.self.serving, true);
+        assert.equal(view.self.meshUrl, ready.url);
+        assert.equal(view.pairing?.computerCode, pairingCode);
+      });
+
+      // Machine B joins BEFORE starting its own server (so A initially has url === "" for B!)
+      await withMachineEnv(envB, async () => {
+        const joined = await joinDeviceMesh(pairingCode, { name: "mac-b" });
+        assert.equal(joined.hostName, "mac-a");
+      });
+
+      const before = await rpc<{ peers: { name: string; url: string }[] }>("peers");
+      assert.equal(before.peers.length, 1);
+      assert.equal(before.peers[0].url, "");
+
+      // Machine B starts its own server and announces its live URL -> Machine A self-heals B's URL!
+      await withMachineEnv(envB, async () => {
+        serverB = new DeviceMeshServer({
+          host: "127.0.0.1",
+          port: 0,
+          noTls: true,
+          name: "mac-b",
+        });
+        await serverB.listen();
+        const ann = await serverB.announceToPeers();
+        assert.deepEqual(ann.announced, ["mac-a"]);
+      });
+
+      const after = await rpc<{ peers: { name: string; url: string }[] }>("peers");
+      assert.equal(after.peers[0].url, serverB!.url);
+
+      // Machine A can now sync directly back to Machine B!
+      const synced = await withMachineEnv(envB, () => rpc<{ sync: { synced: string[]; errors: unknown[] } }>("sync"));
+      assert.deepEqual(synced.sync.synced, ["mac-b"]);
+      assert.equal(synced.sync.errors.length, 0);
+
+      await withMachineEnv(envA, async () => {
+        assert.equal(await stopLocalControlPairing(), true);
+      });
+
+      await rpc("close");
+    } finally {
+      if (serverB) await withMachineEnv(envB, () => serverB!.close());
+      child.kill();
+      rmSync(rootTmp, { recursive: true, force: true });
+    }
+  });
+
+  test("multi-transport URL validation and smart LAN-first / Tailnet-first failover ordering", () => {
+    // Private overlay & Twingate / ZeroTier / mDNS suffixes pass assertPrivatePeerUrl:
+    assert.equal(assertPrivatePeerUrl("http://10.147.20.5:8790").scope, "lan");
+    assert.equal(assertPrivatePeerUrl("http://devbox.twingate:8790").scope, "lan");
+    assert.equal(assertPrivatePeerUrl("http://mac-mini.local:8790").scope, "lan");
+    assert.equal(assertPrivatePeerUrl("http://node1.zt:8790").scope, "lan");
+    assert.equal(assertPrivatePeerUrl("https://box.internal:8790").scope, "lan");
+    // Cloud metadata is ALWAYS blocked even with .internal suffix or allowTunnel:
+    assert.throws(() => assertPrivatePeerUrl("http://metadata.google.internal/computeMetadata"), /metadata/i);
+    assert.throws(() => assertPeerUrl("https://metadata.google.internal", { allowTunnel: true }), /invalid tunnel/i);
+
+    // Custom HTTPS tunnels require explicit opt-in and HTTPS only:
+    assert.deepEqual(assertPeerUrl("https://hush.mybox.dev/path", { allowTunnel: true }), {
+      url: "https://hush.mybox.dev",
+      scope: "tunnel",
+    });
+    assert.throws(() => assertPeerUrl("http://hush.mybox.dev", { allowTunnel: true }), /https:\/\//i);
+
+    const mixed = [
+      "https://hush.mybox.dev",
+      "http://10.147.20.5:8792",
+      "https://mac.tail0f78a.ts.net:8791",
+      "http://192.168.1.42:8792",
+    ];
+    // Both have Tailscale -> Tailnet first, then LAN, then ZeroTier overlay, then HTTPS tunnel:
+    assert.deepEqual(orderedPeerUrls(mixed, { tailnetIp: "100.80.1.2" }), [
+      "https://mac.tail0f78a.ts.net:8791",
+      "http://192.168.1.42:8792",
+      "http://10.147.20.5:8792",
+      "https://hush.mybox.dev",
+    ]);
+    // Tailscale switched OFF locally -> LAN is first line of attach, then overlay, then tunnel, then Tailnet:
+    assert.deepEqual(orderedPeerUrls(mixed, { tailnetIp: null, tailnetDns: null }), [
+      "http://192.168.1.42:8792",
+      "http://10.147.20.5:8792",
+      "https://hush.mybox.dev",
+      "https://mac.tail0f78a.ts.net:8791",
+    ]);
+    assert.ok(Array.isArray(detectAllPrivateIPv4s()));
+  });
+
+  test("joinDeviceMesh and syncWithDevices automatically fail over from dead Tailnet endpoint to live LAN fallback", async () => {
+    const rootTmp = mkdtempSync(join(tmpdir(), "hush-dev-failover-"));
+    const homeA = join(rootTmp, "home-a");
+    const homeB = join(rootTmp, "home-b");
+    mkdirSync(homeA, { recursive: true });
+    mkdirSync(homeB, { recursive: true });
+    const idA = generateIdentity();
+    const idB = generateIdentity();
+    const envB = { home: homeB, identity: encodeSecret(idB) };
+    const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+    const hostScript = `
+      import { createInterface } from "node:readline";
+      import { DeviceMeshServer, encodePairingCode, meshSigner, meshTransportKey } from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "devices.ts")).href)};
+      import { encodeSpk, encodePub } from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "crypto.ts")).href)};
+      import { requireIdentity } from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "identity.ts")).href)};
+      const server = new DeviceMeshServer({
+        host: "127.0.0.1",
+        port: 0,
+        noTls: true,
+        name: "mac-failover",
+        onApproveJoin: async () => true,
+      });
+      await server.listen();
+      const s = server.startPairing({ ttlMs: 120_000 });
+      const id = requireIdentity();
+      // Craft pairing code with an unreachable primary Tailnet URL + live LAN fallback URL!
+      const code = encodePairingCode({
+        u: "http://127.0.0.1:1",
+        us: [server.url],
+        s: s.secret,
+        k: encodeSpk(meshSigner(id).spk),
+        x: encodePub(meshTransportKey(id).pub),
+        n: "mac-failover",
+        sc: "auto",
+      });
+      process.stdout.write(JSON.stringify({ ready: true, code, liveUrl: server.url }) + "\\n");
+      const rl = createInterface({ input: process.stdin });
+      for await (const line of rl) {
+        if (line.trim() === "close") {
+          await server.close();
+          break;
+        }
+      }
+    `;
+
+    const child = spawn(process.execPath, ["--input-type=module", "-e", hostScript], {
+      env: {
+        ...process.env,
+        HUSH_HOME: homeA,
+        HUSH_IDENTITY: encodeSecret(idA),
+        HUSH_NO_KEYCHAIN: "1",
+        HUSH_BIOMETRY: "off",
+        HUSH_NO_DIALOG: "1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const readyLine = await new Promise<string>((resolve) => {
+      let buf = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (c: string) => {
+        buf += c;
+        const i = buf.indexOf("\n");
+        if (i !== -1) resolve(buf.slice(0, i));
+      });
+    });
+    const ready = JSON.parse(readyLine) as { ready: boolean; code: string; liveUrl: string };
+    try {
+      await withMachineEnv(envB, async () => {
+        const joined = await joinDeviceMesh(ready.code, { name: "mac-lan" });
+        assert.equal(joined.hostName, "mac-failover");
+        assert.equal(joined.hostUrl, ready.liveUrl);
+        assert.ok(joined.device.urls?.includes(ready.liveUrl));
+
+        // Corrupt primary URL back to dead port 1 while keeping fallback in `urls` -> syncWithDevices must auto-failover!
+        saveTrustedDevice({ ...joined.device, url: "http://127.0.0.1:1", urls: ["http://127.0.0.1:1", ready.liveUrl] });
+        const synced = await syncWithDevices({ timeoutMs: 2500 });
+        assert.deepEqual(synced.synced, ["mac-failover"]);
+        assert.equal(synced.errors.length, 0);
+      });
+      child.stdin.write("close\n");
+    } finally {
+      child.kill();
+      rmSync(rootTmp, { recursive: true, force: true });
     }
   });
 });

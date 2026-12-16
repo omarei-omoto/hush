@@ -30,7 +30,6 @@ import { setSkip, setupState } from "./setup.ts";
 import { parseJson } from "./json.ts";
 import { writeRepoFile } from "./vault-files.ts";
 import {
-  DEFAULT_MESH_PORT,
   DEFAULT_UNLOCK_TTL_SECONDS,
   DeviceMeshServer,
   MAX_UNLOCK_TTL_SECONDS,
@@ -38,9 +37,12 @@ import {
   joinDeviceMesh,
   loadTrustedDevices,
   lockMeshDevices,
+  probeLocalMeshControl,
+  requestLocalControlPairing,
   revokeDevice,
   setMeshNotifyUrl,
   setRequireRemoteUnlock,
+  stopLocalControlPairing,
   syncWithDevices,
   triggerBackgroundMeshSync,
   unlockMeshDevices,
@@ -220,19 +222,11 @@ let uiMeshServer: DeviceMeshServer | null = null;
 async function ensureUiMeshServer(allowLan = false): Promise<DeviceMeshServer> {
   if (uiMeshServer && (!allowLan || !uiMeshServer.tailnetOnly)) return uiMeshServer;
   if (uiMeshServer) await stopUiMeshServer();
-  const candidate = new DeviceMeshServer({ port: DEFAULT_MESH_PORT, allowLan });
-  try {
-    await candidate.listen();
-    uiMeshServer = candidate;
-    return uiMeshServer;
-  } catch (err) {
-    await candidate.close().catch(() => {});
-    if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
-    const fallback = new DeviceMeshServer({ port: 0, allowLan });
-    await fallback.listen();
-    uiMeshServer = fallback;
-    return uiMeshServer;
-  }
+  const candidate = new DeviceMeshServer({ allowLan });
+  await candidate.listen();
+  uiMeshServer = candidate;
+  void candidate.announceToPeers().catch(() => {});
+  return uiMeshServer;
 }
 
 export async function stopUiMeshServer(): Promise<void> {
@@ -1306,13 +1300,21 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
       const action = typeof body.action === "string" ? body.action : "";
 
       if (action === "pair-start") {
-        const srv = await ensureUiMeshServer(Boolean(body.allowLan));
+        const allowLan = Boolean(body.allowLan);
+        if (!allowLan && !uiMeshServer) {
+          const live = await probeLocalMeshControl(500).catch(() => null);
+          if (live && (await requestLocalControlPairing(300_000))) {
+            return json(res, 200, await devicesOverview(uiMeshServer));
+          }
+        }
+        const srv = await ensureUiMeshServer(allowLan);
         srv.startPairing({ ttlMs: 300_000 });
         return json(res, 200, await devicesOverview(uiMeshServer));
       }
 
       if (action === "pair-stop") {
         uiMeshServer?.stopPairing();
+        await stopLocalControlPairing().catch(() => {});
         return json(res, 200, await devicesOverview(uiMeshServer));
       }
 
@@ -1340,7 +1342,14 @@ export async function handleApi(ctx: UiCtx, req: IncomingMessage, res: ServerRes
           return json(res, 400, { error: "paste a pairing code starting with hushdev1:" });
         }
         const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : undefined;
-        const joined = await joinDeviceMesh(body.code.trim(), { ...(name ? { name } : {}) });
+        const liveCtrl = uiMeshServer ? null : await probeLocalMeshControl(500).catch(() => null);
+        const localUrl = uiMeshServer?.url || liveCtrl?.meshUrl || undefined;
+        const localUrls = uiMeshServer?.urls || liveCtrl?.meshUrls || undefined;
+        const joined = await joinDeviceMesh(body.code.trim(), {
+          ...(name ? { name } : {}),
+          ...(localUrl ? { localUrl } : {}),
+          ...(localUrls?.length ? { localUrls } : {}),
+        });
         audit(ctx.hushDir, { actor: "ui", action: "devices.join", host: joined.hostName, addedKeys: joined.addedKeys });
         return json(res, 200, {
           ...(await devicesOverview(uiMeshServer)),

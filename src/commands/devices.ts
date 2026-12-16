@@ -3,22 +3,31 @@
  * sync your encrypted global library across machines, and bio-auth on one
  * device to unlock the rest on the same LAN or Tailnet.
  */
+import { readFileSync } from "node:fs";
 import { requestApproval } from "../approval.ts";
 import { biometryStatus } from "../biometry.ts";
 import { installDevicesDaemon, uninstallDevicesDaemon } from "../daemon.ts";
 import {
-  DEFAULT_MESH_PORT,
   DEFAULT_UNLOCK_TTL_SECONDS,
   DeviceMeshServer,
   MAX_UNLOCK_TTL_SECONDS,
   devicesOverview,
   joinDeviceMesh,
   lockMeshDevices,
+  probeLocalMeshControl,
+  requestLocalControlPairing,
   revokeDevice,
   setMeshNotifyUrl,
+  setMeshTailnetOnly,
+  setMeshTunnelUrl,
   setRequireRemoteUnlock,
+  stopLocalControlPairing,
   syncWithDevices,
   unlockMeshDevices,
+  waitForLocalMeshControl,
+  waitLocalControlJoin,
+  waitLocalControlPhone,
+  type LocalMeshControlStatus,
 } from "../devices.ts";
 import { hushHome, requireIdentity } from "../identity.ts";
 import { qrShouldInvert, qrToTerminal } from "../qr.ts";
@@ -40,10 +49,58 @@ function parseTtlSeconds(raw: string | undefined): number {
   return secs;
 }
 
-function parsePort(raw: string | undefined): number {
-  const port = Number(raw ?? DEFAULT_MESH_PORT);
+function parseOptionalPort(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const port = Number(raw);
   if (!Number.isInteger(port) || port < 0 || port > 65535) die("--port must be a valid port number (0–65535).");
   return port;
+}
+
+function canAutoInstallDaemon(a: Args): boolean {
+  if (process.platform !== "darwin" && process.platform !== "linux") return false;
+  if (bool(a, "no-daemon") || process.env.HUSH_NO_DAEMON === "1") return false;
+  if (process.env.HUSH_HOME) return false;
+  return true;
+}
+
+function readLogTail(path: string, maxLines = 12): string {
+  try {
+    return readFileSync(path, "utf8").trim().split("\n").slice(-maxLines).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+async function ensureBackgroundMesh(
+  a: Args,
+  opts: { allowLan?: boolean; tailnetOnly?: boolean; tunnelUrl?: string; name?: string; noTls?: boolean } = {},
+): Promise<LocalMeshControlStatus | null> {
+  const existing = await probeLocalMeshControl(800);
+  if (existing) return existing;
+  if (!canAutoInstallDaemon(a)) return null;
+
+  const args: string[] = [];
+  if (opts.name) args.push("--name", opts.name);
+  if (opts.noTls) args.push("--no-tls");
+  if (opts.allowLan) args.push("--allow-lan");
+  if (opts.tailnetOnly) args.push("--tailnet-only");
+  if (opts.tunnelUrl) args.push("--tunnel", opts.tunnelUrl);
+
+  try {
+    const installed = installDevicesDaemon(args);
+    const live = await waitForLocalMeshControl(5000);
+    if (live) {
+      const urls = live.meshUrls?.length ? live.meshUrls.join(", ") : live.meshUrl;
+      info(`${green("✓")} background mesh running on ${cyan(urls)}`);
+      return live;
+    }
+    const tail = readLogTail(installed.errPath);
+    if (tail) {
+      info(yellow(`  Note: background service did not answer yet (${installed.errPath}):`));
+      info(dim(`  ${tail.split("\n").join("\n  ")}`));
+    }
+  } catch { /* fall back gracefully */ }
+  return null;
 }
 
 export async function cmdDevices(a: Args): Promise<void> {
@@ -68,12 +125,16 @@ async function lsDevices(a: Args): Promise<void> {
   }
 
   info(bold(`This device: ${shown(view.self.name)}`));
-  const netLine = view.self.tailnetDns
-    ? `Tailnet: ${view.self.tailnetDns}${view.self.tailnetIp ? ` (${view.self.tailnetIp})` : ""}`
-    : view.self.lanIp
-      ? `LAN: ${view.self.lanIp}`
-      : "Local only (no LAN or Tailnet interface detected)";
+  const netParts: string[] = [];
+  if (view.self.tailnetDns) netParts.push(`Tailnet: ${view.self.tailnetDns}${view.self.tailnetIp ? ` (${view.self.tailnetIp})` : ""}`);
+  if (view.self.lanIps.length) netParts.push(`LAN/overlay: ${view.self.lanIps.join(", ")}`);
+  if (view.self.tunnelUrl) netParts.push(`Tunnel: ${view.self.tunnelUrl}`);
+  const netLine = netParts.length ? netParts.join(" · ") : "Local only (no LAN or Tailnet interface detected)";
   info(`  ${dim(netLine)}`);
+  if (view.self.serving && view.self.meshUrl) {
+    const endpoints = view.self.meshUrls.length ? view.self.meshUrls.join(" · ") : view.self.meshUrl;
+    info(`  ${green("● Serving")} ${dim(endpoints)}`);
+  }
   if (view.unlock) {
     const mins = Math.max(1, Math.ceil(view.unlock.remainingMs / 60_000));
     info(`  ${green("● Unlocked")} via ${bold(shown(view.unlock.by))} (${view.unlock.via}, ${mins}m left · ${view.unlock.scope})`);
@@ -103,12 +164,72 @@ async function lsDevices(a: Args): Promise<void> {
 
 async function pairDevice(a: Args): Promise<void> {
   requireIdentity();
-  const port = parsePort(str(a, "port"));
+  const port = parseOptionalPort(str(a, "port"));
   const host = str(a, "host");
   const name = str(a, "name");
   const noTls = bool(a, "no-tls");
   const allowLan = bool(a, "allow-lan");
+  const tailnetOnly = bool(a, "tailnet-only");
+  const tunnelUrl = str(a, "tunnel");
   const phoneOnly = bool(a, "phone");
+
+  // Prefer the persistent background mesh daemon (auto-installing it if needed)
+  // so pairing never collides with another app's port or requires `--port` / `--uninstall`.
+  if (port === undefined && !host && !tunnelUrl && !tailnetOnly) {
+    const daemon = await ensureBackgroundMesh(a, { allowLan, name, noTls });
+    if (daemon) {
+      const session = await requestLocalControlPairing(300_000);
+      if (session) {
+        const ac = new AbortController();
+        const onSig = () => {
+          ac.abort();
+          void stopLocalControlPairing();
+        };
+        process.once("SIGINT", onSig);
+        process.once("SIGTERM", onSig);
+        try {
+          if (phoneOnly) {
+            info(bold("Pair a phone or browser passkey (Face ID / Android Fingerprint / Touch ID)"));
+            info("");
+            if (session.phoneNeedsHttps) {
+              info(yellow("  Note: Tailscale HTTPS certificate is not active on this machine."));
+              info(dim("  Browsers require HTTPS for phone passkeys. Enable HTTPS in Tailscale DNS settings,"));
+              info(dim("  or open the localhost URL below in Safari/Chrome on this same Mac."));
+              info("");
+            }
+            if (!bool(a, "no-qr")) {
+              info(qrToTerminal(session.phoneUrl, "M", 2, bool(a, "qr-invert") || qrShouldInvert()));
+              info("");
+            }
+            info(`  ${cyan(session.phoneUrl)}`);
+            info(dim("\n  Waiting for biometric registration (expires in 5m; Ctrl-C to cancel)…\n"));
+
+            const device = await waitLocalControlPhone(session.phoneToken, ac.signal);
+            if (!device) die("Pairing cancelled or timed out.");
+            info(`${green("✓")} paired passkey ${bold(shown(device.name))} (${device.rpId})`);
+            return;
+          }
+
+          info(bold("Add another computer to your trusted devices"));
+          info("");
+          info(`  Run this on your other computer (or paste the code into ${cyan("hush ui → Devices → Join")}):`);
+          info("");
+          info(`    ${cyan(session.computerCommand)}`);
+          info("");
+          info(dim(`  Listening on ${daemon.meshUrl} (${daemon.scope}${daemon.tlsActive ? ", HTTPS" : ", LAN HMAC+Ed25519"})`));
+          info(dim("  Waiting for the other computer to join (expires in 5m; Ctrl-C to cancel)…\n"));
+
+          const devName = await waitLocalControlJoin(300_000, ac.signal);
+          if (!devName) die("Pairing cancelled or timed out.");
+          info(`${green("✓")} ${bold(shown(devName))} joined your trusted devices and synced your global library.`);
+          return;
+        } finally {
+          process.removeListener("SIGINT", onSig);
+          process.removeListener("SIGTERM", onSig);
+        }
+      }
+    }
+  }
 
   let joinedResolve: ((name: string) => void) | null = null;
   const joinedPromise = new Promise<string>((resolve) => {
@@ -116,11 +237,13 @@ async function pairDevice(a: Args): Promise<void> {
   });
 
   const server = new DeviceMeshServer({
-    port,
+    ...(port !== undefined ? { port } : {}),
     ...(host ? { host } : {}),
     ...(name ? { name } : {}),
     noTls,
     allowLan,
+    ...(tailnetOnly ? { tailnetOnly: true } : {}),
+    ...(tunnelUrl ? { tunnelUrl } : {}),
     onEvent: (ev) => {
       if (ev.kind === "joined" && ev.device) joinedResolve?.(ev.device);
     },
@@ -198,8 +321,20 @@ async function joinDevice(a: Args): Promise<void> {
   if (!code) die("Usage: hush devices join <hushdev1:...>", "Get the code from `hush devices pair` or `hush ui → Devices`.");
   requireIdentity();
   const name = str(a, "name");
+  const allowLan = bool(a, "allow-lan");
+  const tailnetOnly = bool(a, "tailnet-only");
+  const tunnelUrl = str(a, "tunnel");
+
+  // Ensure this machine's own mesh service is up first so the host immediately
+  // receives all our live endpoints (Tailnet + LAN + overlays) and two-way sync/unlock work out of the box.
+  const localDaemon = await ensureBackgroundMesh(a, { allowLan, tailnetOnly, tunnelUrl, name });
+
   info(dim("Connecting to host — approve the prompt on your other computer…"));
-  const res = await joinDeviceMesh(code, { ...(name ? { name } : {}) });
+  const res = await joinDeviceMesh(code, {
+    ...(name ? { name } : {}),
+    ...(localDaemon?.meshUrl ? { localUrl: localDaemon.meshUrl } : {}),
+    ...(localDaemon?.meshUrls?.length ? { localUrls: localDaemon.meshUrls } : {}),
+  });
   info(`${green("✓")} joined ${bold(shown(res.hostName))} (${res.scope}) · safety code ${bold(res.safetyCode)}`);
   info(`  ${dim(`Global library synced (${res.addedKeys} key${res.addedKeys === 1 ? "" : "s"} added).`)}`);
   if (res.backupPath) info(`  ${dim(`Previous local library backed up to ${res.backupPath}`)}`);
@@ -251,20 +386,34 @@ async function serveDevices(a: Args): Promise<void> {
     info(res.removed ? `${green("✓")} removed background service (${res.unitPath})` : dim(`No background service installed at ${res.unitPath}.`));
     return;
   }
-  const port = parsePort(str(a, "port"));
+  const port = parseOptionalPort(str(a, "port"));
   const host = str(a, "host");
   const name = str(a, "name");
   const noTls = bool(a, "no-tls");
   const allowLan = bool(a, "allow-lan");
+  const tailnetOnly = bool(a, "tailnet-only");
+  const tunnelUrl = str(a, "tunnel");
 
   if (bool(a, "install")) {
-    const args: string[] = ["--port", String(port)];
+    const args: string[] = [];
+    if (port !== undefined) args.push("--port", String(port));
     if (host) args.push("--host", host);
     if (name) args.push("--name", name);
     if (noTls) args.push("--no-tls");
     if (allowLan) args.push("--allow-lan");
+    if (tailnetOnly) args.push("--tailnet-only");
+    if (tunnelUrl) args.push("--tunnel", tunnelUrl);
     const res = installDevicesDaemon(args);
-    info(`${green("✓")} installed background service (${res.manager})`);
+    const live = await waitForLocalMeshControl(5000);
+    if (!live) {
+      const tail = readLogTail(res.errPath);
+      die(
+        `Background service was installed (${res.unitPath}), but did not start cleanly.` +
+          (tail ? `\n\n${tail}` : `\nCheck logs at ${res.errPath}`),
+      );
+    }
+    const endpoints = live.meshUrls?.length ? live.meshUrls.join(" · ") : live.meshUrl;
+    info(`${green("✓")} background service running on ${cyan(endpoints)} (${res.manager})`);
     info(`  ${dim(res.unitPath)}`);
     info(`  ${dim(`Logs: ${res.logPath}`)}`);
     return;
@@ -272,17 +421,30 @@ async function serveDevices(a: Args): Promise<void> {
 
   requireIdentity();
   const server = new DeviceMeshServer({
-    port,
+    ...(port !== undefined ? { port } : {}),
     ...(host ? { host } : {}),
     ...(name ? { name } : {}),
     noTls,
     allowLan,
+    ...(tailnetOnly ? { tailnetOnly: true } : {}),
+    ...(tunnelUrl ? { tunnelUrl } : {}),
+    enableControl: true,
     onEvent: (ev) => info(`${dim(new Date().toISOString().slice(11, 19))}  ${ev.kind}${ev.device ? ` (${ev.device})` : ""}: ${ev.detail}`),
   });
   await server.listen();
   const bridge = await startLocalWebAuthnBridge(server.hub);
-  info(`${green("✓")} trusted devices mesh listening on ${cyan(server.url)} (${server.scope}${server.tlsActive ? ", HTTPS" : ""})`);
+  info(`${green("✓")} trusted devices mesh listening on ${cyan(server.urls.join(" · "))} (${server.scope}${server.tlsActive ? ", HTTPS" : ""})`);
+  if (server.lanUrl && server.lanUrl !== server.url) {
+    info(dim(`  Local HTTP endpoint (LAN / ZeroTier / WireGuard / cloudflared): ${server.lanUrl}`));
+  }
   info(dim("  Handling encrypted library sync, cross-device biometric unlock, and WebAuthn /approve passkeys. Ctrl-C to stop."));
+
+  // Announce our live URL to paired peers so port or network changes self-heal automatically.
+  void server.announceToPeers().then((res) => {
+    if (res.announced.length) {
+      info(dim(`  Announced live URL to: ${res.announced.join(", ")}`));
+    }
+  });
 
   await new Promise<void>((resolve) => {
     const stop = async () => {
@@ -298,9 +460,13 @@ async function serveDevices(a: Args): Promise<void> {
 async function policyDevices(a: Args): Promise<void> {
   const remoteRaw = str(a, "remote-unlock");
   const notifyRaw = str(a, "notify-url");
-  if (remoteRaw === undefined && notifyRaw === undefined) {
+  const tunnelRaw = str(a, "tunnel");
+  const tailnetOnlyRaw = str(a, "tailnet-only");
+  if (remoteRaw === undefined && notifyRaw === undefined && tunnelRaw === undefined && tailnetOnlyRaw === undefined) {
     const view = await devicesOverview();
     info(`  requireRemoteUnlock: ${bold(view.self.requireRemoteUnlock ? "on" : "off")}`);
+    info(`  tailnetOnly:         ${bold(view.self.tailnetOnly ? "on" : "off")}`);
+    info(`  tunnelUrl:           ${dim(view.self.tunnelUrl ?? "(none)")}`);
     info(`  notifyUrl:           ${dim(view.self.notifyUrl ?? "(none)")}`);
     return;
   }
@@ -308,6 +474,15 @@ async function policyDevices(a: Args): Promise<void> {
     if (remoteRaw !== "on" && remoteRaw !== "off") die("--remote-unlock takes on or off.");
     setRequireRemoteUnlock(remoteRaw === "on");
     info(`${green("✓")} requireRemoteUnlock is now ${bold(remoteRaw)}`);
+  }
+  if (tailnetOnlyRaw !== undefined) {
+    if (tailnetOnlyRaw !== "on" && tailnetOnlyRaw !== "off") die("--tailnet-only takes on or off.");
+    setMeshTailnetOnly(tailnetOnlyRaw === "on");
+    info(`${green("✓")} tailnetOnly is now ${bold(tailnetOnlyRaw)} (restart background service with \`hush devices serve --install\` to apply)`);
+  }
+  if (tunnelRaw !== undefined) {
+    const saved = setMeshTunnelUrl(tunnelRaw === "off" || tunnelRaw === "none" ? null : tunnelRaw);
+    info(saved ? `${green("✓")} custom HTTPS tunnel saved (${saved})` : `${green("✓")} custom HTTPS tunnel cleared`);
   }
   if (notifyRaw !== undefined) {
     const saved = setMeshNotifyUrl(notifyRaw === "off" || notifyRaw === "none" ? null : notifyRaw);

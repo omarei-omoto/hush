@@ -193,10 +193,10 @@ function renderDevices(page){
   const self=DEV.self||{name:"this device",scope:"lan",biometryAvailable:false,biometryLabel:"biometry"};
   const un=DEV.unlock;
   const netDesc=self.tailnetDns
-    ?(self.tailnetOnly?"Tailnet only · ":"Tailnet + LAN · ")+self.tailnetDns+(self.tailnetIp?" ("+self.tailnetIp+")":"")
+    ?(self.tailnetOnly?"Tailnet only · ":"Tailnet + LAN/overlay · ")+self.tailnetDns+(self.tailnetIp?" ("+self.tailnetIp+")":"")+(self.lanIp&&!self.tailnetOnly?" · "+self.lanIp:"")+(self.tunnelUrl?" · "+self.tunnelUrl:"")
     :self.lanIp
-      ?"Local Wi-Fi / LAN · "+self.lanIp
-      :"Local only (connect to Wi-Fi or Tailscale to sync with other devices)";
+      ?"LAN / overlay · "+self.lanIp+(self.tunnelUrl?" · "+self.tunnelUrl:"")
+      :(self.tunnelUrl?"Tunnel · "+self.tunnelUrl:"Local only (connect to Wi-Fi, Tailscale, ZeroTier, or a tunnel to sync)");
   const bioDesc=self.biometryAvailable
     ?self.biometryLabel+" ready"
     :(DEV.passkeys&&DEV.passkeys.length?"Unlock via paired phone passkey":"No local fingerprint reader — pair a phone passkey or unlock from another Mac");

@@ -5,9 +5,10 @@
  * Linux: systemd user unit at `~/.config/systemd/user/hush-approvals.service`
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
 import { homedir, platform } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { onPath } from "./which.ts";
 import { writeFileAtomic } from "./vault-files.ts";
 
 export const LAUNCHD_LABEL = "dev.tryhush.approvals";
@@ -103,20 +104,56 @@ WantedBy=default.target
 }
 
 /** Resolve how to invoke this exact hush binary / CLI script from a service manager. */
-export function resolveHushInvocation(cliArgs: string[]): { program: string; args: string[] } {
-  const execPath = resolve(process.execPath);
-  const entry = process.argv[1];
-  // Standalone Bun binary: process.argv[1] is either missing, virtual /$bunfs/, or not a JS/TS file on disk.
-  const isScript = Boolean(entry && /\.[cm]?[jt]s$/.test(entry) && existsSync(entry));
-  return isScript
-    ? { program: execPath, args: [resolve(entry!), ...cliArgs] }
-    : { program: execPath, args: cliArgs };
+export function resolveHushInvocation(
+  cliArgs: string[],
+  env: { execPath?: string; argv1?: string } = {},
+): { program: string; args: string[] } {
+  const rawExec = resolve(env.execPath ?? process.execPath);
+  const entry = env.argv1 ?? process.argv[1];
+  const execBase = basename(rawExec).toLowerCase();
+  const isJsRuntime = /^(node|bun|deno)(\.exe)?$/.test(execBase);
+
+  let realExec = rawExec;
+  try {
+    realExec = realpathSync(rawExec);
+  } catch { /* keep rawExec */ }
+
+  // Prefer a stable PATH symlink (e.g. `/opt/homebrew/bin/node`) over a versioned
+  // Cellar path (`/opt/homebrew/Cellar/node/25.9.0_2/bin/node`) so minor runtime
+  // upgrades don't break installed launchd/systemd units.
+  let program = rawExec;
+  if (isJsRuntime && !env.execPath) {
+    const candidate = onPath(basename(rawExec));
+    if (candidate) {
+      try {
+        if (realpathSync(candidate) === realExec) program = resolve(candidate);
+      } catch { /* keep rawExec */ }
+    }
+  }
+
+  if (entry && !entry.includes("/$bunfs/") && existsSync(entry)) {
+    const resolvedEntry = resolve(entry);
+    let realEntry = resolvedEntry;
+    try {
+      realEntry = realpathSync(resolvedEntry);
+    } catch { /* keep resolvedEntry */ }
+
+    // Standalone compiled binary: argv[1] points at the executable itself, or execPath isn't a JS runtime and entry isn't a script.
+    if (realEntry !== realExec && (isJsRuntime || /\.[cm]?[jt]s$/i.test(realEntry))) {
+      // Pass realEntry so Node always sees the `.js`/`.ts` extension even when
+      // launched via an extensionless npm bin symlink (e.g. `/opt/homebrew/bin/hush`).
+      return { program, args: [realEntry, ...cliArgs] };
+    }
+  }
+
+  return { program, args: cliArgs };
 }
 
 export interface DaemonInstallResult {
   manager: "launchd" | "systemd";
   unitPath: string;
   logPath: string;
+  errPath: string;
 }
 
 export function installApprovalsDaemon(
@@ -149,7 +186,7 @@ export function installApprovalsDaemon(
       } catch { /* not loaded yet */ }
       execFileSync("launchctl", ["bootstrap", domain, unitPath], { stdio: "pipe", timeout: 10_000 });
     }
-    return { manager: "launchd", unitPath, logPath };
+    return { manager: "launchd", unitPath, logPath, errPath };
   }
 
   if (os === "linux") {
@@ -160,7 +197,7 @@ export function installApprovalsDaemon(
       execFileSync("systemctl", ["--user", "daemon-reload"], { stdio: "pipe", timeout: 10_000 });
       execFileSync("systemctl", ["--user", "enable", "--now", SYSTEMD_SERVICE], { stdio: "pipe", timeout: 10_000 });
     }
-    return { manager: "systemd", unitPath, logPath };
+    return { manager: "systemd", unitPath, logPath, errPath };
   }
 
   throw new Error(`Background service installation is supported on macOS (launchd) and Linux (systemd --user), not ${os}.`);
@@ -224,7 +261,7 @@ export function installDevicesDaemon(
       } catch { /* not loaded yet */ }
       execFileSync("launchctl", ["bootstrap", domain, unitPath], { stdio: "pipe", timeout: 10_000 });
     }
-    return { manager: "launchd", unitPath, logPath };
+    return { manager: "launchd", unitPath, logPath, errPath };
   }
 
   if (os === "linux") {
@@ -235,7 +272,7 @@ export function installDevicesDaemon(
       execFileSync("systemctl", ["--user", "daemon-reload"], { stdio: "pipe", timeout: 10_000 });
       execFileSync("systemctl", ["--user", "enable", "--now", DEVICES_SYSTEMD_SERVICE], { stdio: "pipe", timeout: 10_000 });
     }
-    return { manager: "systemd", unitPath, logPath };
+    return { manager: "systemd", unitPath, logPath, errPath };
   }
 
   throw new Error(`Background service installation is supported on macOS (launchd) and Linux (systemd --user), not ${os}.`);

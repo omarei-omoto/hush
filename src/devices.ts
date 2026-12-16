@@ -3171,7 +3171,7 @@ export async function devicesOverview(activeServer?: DeviceMeshServer | null): P
       lanIp: net.lanIp,
       lanIps: net.lanIps,
       scope: activeServer?.scope ?? liveCtrl?.scope ?? (st.tunnelUrl ? "tunnel" : st.tailnetOnly && net.tailnetIp ? "tailnet" : net.scope),
-      tailnetOnly: activeServer ? activeServer.tailnetOnly : Boolean(liveCtrl?.tailnetOnly ?? (st.tailnetOnly && net.tailnetIp)),
+      tailnetOnly: activeServer ? activeServer.tailnetOnly : Boolean(liveCtrl?.tailnetOnly ?? st.tailnetOnly),
       biometryAvailable: bio.available,
       biometryLabel: bio.kind === "none" ? "Biometry" : bio.kind,
       meshUrl: activeServer?.url || liveCtrl?.meshUrl || null,

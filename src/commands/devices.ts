@@ -117,6 +117,14 @@ export async function cmdDevices(a: Args): Promise<void> {
   die(`Unknown: hush devices ${sub}`, "hush devices [ls|pair|join|sync|unlock|lock|serve|policy|rm]");
 }
 
+function viaLabel(via?: string): string {
+  if (via === "tailnet") return "Tailnet";
+  if (via === "lan") return "LAN";
+  if (via === "overlay") return "Overlay";
+  if (via === "tunnel") return "Tunnel";
+  return "";
+}
+
 async function lsDevices(a: Args): Promise<void> {
   const view = await devicesOverview();
   if (bool(a, "json")) {
@@ -131,9 +139,16 @@ async function lsDevices(a: Args): Promise<void> {
   if (view.self.tunnelUrl) netParts.push(`Tunnel: ${view.self.tunnelUrl}`);
   const netLine = netParts.length ? netParts.join(" · ") : "Local only (no LAN or Tailnet interface detected)";
   info(`  ${dim(netLine)}`);
+  const keySummary =
+    view.self.vault.keyCount > 0
+      ? `${view.self.vault.keyCount} key${view.self.vault.keyCount === 1 ? "" : "s"} across ${view.self.vault.setCount} set${view.self.vault.setCount === 1 ? "" : "s"}`
+      : "empty";
+  info(`  ${dim(`Global library: ${keySummary}`)}`);
   if (view.self.serving && view.self.meshUrl) {
     const endpoints = view.self.meshUrls.length ? view.self.meshUrls.join(" · ") : view.self.meshUrl;
     info(`  ${green("● Serving")} ${dim(endpoints)}`);
+  } else {
+    info(`  ${yellow("○ Background service not running")} ${dim("— run")} ${cyan("hush devices serve --install")}`);
   }
   if (view.unlock) {
     const mins = Math.max(1, Math.ceil(view.unlock.remainingMs / 60_000));
@@ -146,8 +161,26 @@ async function lsDevices(a: Args): Promise<void> {
   if (view.computers.length) {
     info(bold("Trusted computers"));
     for (const d of view.computers) {
-      const synced = d.lastSync ? `synced ${d.lastSync.slice(0, 16).replace("T", " ")}` : "not synced yet";
-      info(`  ${bold(shown(d.name))}  ${dim(d.scope)}  ${dim(d.url || "(client)")}  ${dim(synced)}`);
+      const live = d.live;
+      const via = viaLabel(live?.via);
+      if (live?.state === "synced") {
+        const keys = live.remoteKeyCount !== undefined ? `${live.remoteKeyCount} key${live.remoteKeyCount === 1 ? "" : "s"}` : "";
+        const meta = [keys, via ? `via ${via}` : "", live.latencyMs ? `${live.latencyMs}ms` : ""].filter(Boolean).join(" · ");
+        info(`  ${green("●")} ${bold(shown(d.name))}  ${green("In sync")}  ${dim(meta || d.url)}`);
+      } else if (live?.state === "out-of-sync") {
+        const meta = [live.reason ?? "", via ? `via ${via}` : ""].filter(Boolean).join(" · ");
+        info(`  ${yellow("◐")} ${bold(shown(d.name))}  ${yellow("Out of sync")}  ${dim(meta)}`);
+        if (live.nextStep) info(`      ${dim("→")} ${cyan(live.nextStep)}`);
+      } else if (live?.state === "needs-url") {
+        info(`  ${yellow("○")} ${bold(shown(d.name))}  ${yellow("Needs connection")}  ${dim("(no address recorded yet)")}`);
+        if (live.nextStep) info(`      ${dim("→")} ${cyan(live.nextStep)}`);
+      } else if (live?.state === "offline") {
+        info(`  ${dim("○")} ${bold(shown(d.name))}  ${yellow("Offline")}  ${dim(live.reason ?? d.url ?? "")}`);
+        if (live.nextStep) info(`      ${dim("→")} ${dim(live.nextStep)}`);
+      } else {
+        const synced = d.lastSync ? `synced ${d.lastSync.slice(0, 16).replace("T", " ")}` : "not synced yet";
+        info(`  ${bold(shown(d.name))}  ${dim(d.scope)}  ${dim(d.url || "(client)")}  ${dim(synced)}`);
+      }
     }
   } else {
     info(dim("No other computers paired yet. Run  hush devices pair  or open  hush ui → Devices."));
@@ -159,6 +192,14 @@ async function lsDevices(a: Args): Promise<void> {
     for (const p of view.passkeys) {
       info(`  ${bold(shown(p.name))}  ${dim(p.origin)}  ${dim(`paired ${p.pairedAt.slice(0, 10)}`)}`);
     }
+  }
+
+  info("");
+  if (view.guidance.length) {
+    info(bold("What to do next"));
+    for (const tip of view.guidance) info(`  ${cyan("→")} ${tip}`);
+  } else if (view.computers.length) {
+    info(`${green("✓")} All trusted devices are online and in sync.`);
   }
 }
 
@@ -345,18 +386,38 @@ async function syncDevices(a: Args): Promise<void> {
   requireIdentity();
   const target = a._[1];
   const res = await syncWithDevices({ ...(target ? { device: target } : {}) });
-  if (!res.synced.length && !res.errors.length) {
-    info(dim("No reachable trusted computers with a sync URL. Start `hush devices serve` or `hush ui` on your other machine."));
+  if (!res.details.length) {
+    info(
+      target
+        ? yellow(`No trusted computer named "${target}". Run \`hush devices\` to see paired computers.`)
+        : dim("No trusted computers paired yet. Run `hush devices pair` on one computer and `hush devices join` on the other."),
+    );
     return;
   }
-  for (const name of res.synced) {
-    info(`${green("✓")} synced with ${bold(shown(name))}`);
-  }
-  if (res.addedKeys || res.updatedKeys) {
-    info(`  ${dim(`${res.addedKeys} added, ${res.updatedKeys} updated${res.conflicts ? `, ${res.conflicts} conflict(s)` : ""}.`)}`);
-  }
-  for (const err of res.errors) {
-    info(`${yellow("!")} ${bold(shown(err.device))}: ${err.error}`);
+  for (const d of res.details) {
+    const via = viaLabel(d.via);
+    if (d.status === "up-to-date") {
+      const meta = [d.totalKeys !== undefined ? `${d.totalKeys} key${d.totalKeys === 1 ? "" : "s"}` : "", via ? `via ${via}` : ""]
+        .filter(Boolean)
+        .join(" · ");
+      info(`${green("✓")} ${bold(shown(d.device))} is already up to date${meta ? ` ${dim(`(${meta})`)}` : ""}`);
+    } else if (d.status === "synced") {
+      const changes: string[] = [];
+      if (d.addedKeys) changes.push(`+${d.addedKeys} pulled`);
+      if (d.updatedKeys) changes.push(`${d.updatedKeys} updated`);
+      if (d.remoteAddedKeys) changes.push(`+${d.remoteAddedKeys} pushed`);
+      if (d.remoteUpdatedKeys) changes.push(`${d.remoteUpdatedKeys} updated on peer`);
+      const meta = [via ? `via ${via}` : "", changes.join(", "), d.totalKeys !== undefined ? `${d.totalKeys} total` : ""]
+        .filter(Boolean)
+        .join(" · ");
+      info(`${green("✓")} synced with ${bold(shown(d.device))}${meta ? ` ${dim(`(${meta})`)}` : ""}`);
+    } else if (d.status === "needs-url") {
+      info(`${yellow("○")} ${bold(shown(d.device))}: no address recorded yet`);
+      if (d.nextStep) info(`  ${cyan("→")} ${d.nextStep}`);
+    } else {
+      info(`${yellow("!")} ${bold(shown(d.device))}: ${d.error ?? "unreachable"}`);
+      if (d.nextStep) info(`  ${cyan("→")} ${d.nextStep}`);
+    }
   }
 }
 
@@ -439,10 +500,15 @@ async function serveDevices(a: Args): Promise<void> {
   }
   info(dim("  Handling encrypted library sync, cross-device biometric unlock, and WebAuthn /approve passkeys. Ctrl-C to stop."));
 
-  // Announce our live URL to paired peers so port or network changes self-heal automatically.
-  void server.announceToPeers().then((res) => {
+  // Announce our live URLs to paired peers and pull any changes made while we were asleep/offline.
+  void server.announceToPeers().then(async (res) => {
     if (res.announced.length) {
       info(dim(`  Announced live URL to: ${res.announced.join(", ")}`));
+      const synced = await syncWithDevices({ timeoutMs: 3000 }).catch(() => null);
+      if (synced?.synced.length) {
+        const diff = synced.addedKeys || synced.updatedKeys ? ` (+${synced.addedKeys} added, ${synced.updatedKeys} updated)` : " (up to date)";
+        info(dim(`  Auto-synced with ${synced.synced.join(", ")}${diff}`));
+      }
     }
   });
 

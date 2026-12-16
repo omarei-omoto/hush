@@ -167,6 +167,29 @@ export interface MeshState {
   requireRemoteUnlock?: boolean;
 }
 
+export interface PeerLiveStatus {
+  state: "synced" | "out-of-sync" | "offline" | "needs-url";
+  via?: "tailnet" | "lan" | "overlay" | "tunnel";
+  latencyMs?: number;
+  remoteKeyCount?: number;
+  unlocked?: boolean;
+  reason?: string;
+  nextStep?: string;
+}
+
+export interface MeshSyncPeerDetail {
+  device: string;
+  status: "up-to-date" | "synced" | "error" | "needs-url";
+  via?: "tailnet" | "lan" | "overlay" | "tunnel";
+  addedKeys: number;
+  updatedKeys: number;
+  remoteAddedKeys?: number;
+  remoteUpdatedKeys?: number;
+  totalKeys?: number;
+  error?: string;
+  nextStep?: string;
+}
+
 export interface MeshSyncSummary {
   synced: string[];
   skipped: string[];
@@ -174,6 +197,7 @@ export interface MeshSyncSummary {
   updatedKeys: number;
   conflicts: number;
   errors: { device: string; error: string }[];
+  details: MeshSyncPeerDetail[];
 }
 
 export interface MeshPeerApprovalRequest {
@@ -729,9 +753,17 @@ export function encodePairingCode(payload: PairingCodePayload): string {
 }
 
 export function decodePairingCode(raw: string): PairingCodePayload {
-  const text = raw.trim();
+  let text = raw.trim().replace(/^["'`]+|["'`]+$/g, "").trim();
+  // Forgiving paste: if a user copied the entire `hush devices join hushdev1:...` command
+  // into `hush ui → Join with code`, extract the `hushdev1:...` token automatically.
   if (!text.startsWith(PAIRING_PREFIX)) {
-    throw new ValidationError(`Invalid pairing code — expected a code starting with "${PAIRING_PREFIX}"`);
+    const m = /(?:^|[\s"'`])(hushdev1:[A-Za-z0-9_-]+)/.exec(text);
+    if (m) text = m[1];
+  }
+  if (!text.startsWith(PAIRING_PREFIX)) {
+    throw new ValidationError(
+      `Invalid pairing code — paste the code starting with "${PAIRING_PREFIX}" (or the full \`hush devices join hushdev1:...\` line).`,
+    );
   }
   let parsed: Partial<PairingCodePayload>;
   try {
@@ -1168,15 +1200,111 @@ async function pickReachableUrl(
 }
 
 /**
+ * Deterministic, zero-secret fingerprint of this machine's encrypted global library vault.
+ * Identical on two devices if and only if they hold the exact same encrypted keys & values
+ * (never decrypts values and never exposes key names).
+ */
+export function globalVaultFingerprint(): { vaultId: string | null; hash: string; keyCount: number; setCount: number } {
+  const v = openGlobal();
+  if (!v) return { vaultId: null, hash: "empty", keyCount: 0, setCount: 0 };
+  const rows: string[] = [];
+  const envs = Object.keys(v.data.envs).sort();
+  let keyCount = 0;
+  for (const env of envs) {
+    const entries = v.data.envs[env] ?? {};
+    const keys = Object.keys(entries).sort();
+    for (const k of keys) {
+      keyCount++;
+      rows.push(`${env}\0${k}\0${entries[k].ct}`);
+    }
+  }
+  const hash = sha256Hex(`${v.data.id}\n${rows.join("\n")}`).slice(0, 24);
+  return { vaultId: v.data.id, hash, keyCount, setCount: envs.length };
+}
+
+/**
+ * Self-healing port rediscovery: if a paired peer moved to a different auto-selected port
+ * (e.g. another app took 8790/8791 and hush moved to 8792), probe ports 8790..8805 on the
+ * peer's ALREADY-PINNED private/Tailnet hosts and cryptographically verify `res.spk === peer.spk`.
+ */
+async function rediscoverPeerEndpoint(
+  peer: TrustedDevice,
+  signer: Signer,
+  triedUrls: readonly string[],
+): Promise<{ url: string; urls: string[] } | null> {
+  const triedSet = new Set(triedUrls);
+  const hostProtos: { protocol: string; hostname: string; cat: ReturnType<typeof endpointCategory> }[] = [];
+  const seenHost = new Set<string>();
+  for (const raw of triedUrls) {
+    try {
+      const u = new URL(raw);
+      const cat = endpointCategory(raw);
+      if (cat === "tunnel") continue; // public tunnel hostnames don't shift across 8790..8805
+      const key = `${u.protocol}//${u.hostname.toLowerCase()}`;
+      if (seenHost.has(key)) continue;
+      seenHost.add(key);
+      hostProtos.push({ protocol: u.protocol, hostname: u.hostname, cat });
+    } catch { /* ignore */ }
+  }
+  if (!hostProtos.length) return null;
+
+  const candidates: string[] = [];
+  for (const hp of hostProtos.slice(0, 3)) {
+    for (let p = DEFAULT_MESH_PORT; p <= DEFAULT_MESH_PORT + 15; p++) {
+      const candidate = `${hp.protocol}//${hp.hostname}:${p}`;
+      if (!triedSet.has(candidate) && !candidates.includes(candidate)) candidates.push(candidate);
+    }
+  }
+  if (!candidates.length) return null;
+
+  const probes = candidates.map(async (candidate) => {
+    const res = await meshFetchJson<{ ok?: boolean; spk?: string; urls?: string[] }>(candidate, "GET", "/mesh/ping", {
+      signer,
+      timeoutMs: 900,
+    });
+    if (res.status !== 200 || !res.data.ok || typeof res.data.spk !== "string" || !safeEqual(res.data.spk, peer.spk)) {
+      throw new Error("not matching peer");
+    }
+    return { candidate, urls: Array.isArray(res.data.urls) ? res.data.urls : [] };
+  });
+
+  let winner: { candidate: string; urls: string[] };
+  try {
+    winner = await Promise.any(probes);
+  } catch {
+    return null;
+  }
+
+  const learned = validatedPeerAnnounceUrls(winner.candidate, winner.urls, peer, peer.scope === "tailnet" ? "tailnet" : "lan");
+  const mergedUrls = [...new Set([winner.candidate, ...(learned?.urls ?? [])])];
+  saveTrustedDevice({ ...peer, url: winner.candidate, urls: mergedUrls, lastSeen: new Date().toISOString() });
+
+  // Opportunistically announce our own live endpoints back so the peer heals too.
+  const st = loadMeshState();
+  const myUrl = st.serverUrl ?? "";
+  const myUrls = st.serverUrls ?? (myUrl ? [myUrl] : []);
+  if (myUrl) {
+    void meshFetchJson(winner.candidate, "POST", "/mesh/announce", {
+      signer,
+      body: { url: myUrl, urls: myUrls },
+      timeoutMs: 1500,
+    }).catch(() => {});
+  }
+
+  return { url: winner.candidate, urls: mergedUrls };
+}
+
+/**
  * Send a signed mesh request to a trusted peer, automatically failing over across all known
- * endpoints (Tailnet, LAN, ZeroTier/WireGuard, optional HTTPS tunnel) and remembering whichever worked.
+ * endpoints (Tailnet, LAN, ZeroTier/WireGuard, optional HTTPS tunnel), rediscovering moved
+ * ports on the peer's pinned host when needed, and remembering whichever worked.
  */
 async function meshFetchPeer<T>(
   peer: TrustedDevice,
   method: "GET" | "POST",
   path: string,
-  opts: { body?: unknown; signer?: Signer; timeoutMs?: number } = {},
-): Promise<{ status: number; data: T; usedUrl: string }> {
+  opts: { body?: unknown; signer?: Signer; timeoutMs?: number; allowRediscover?: boolean } = {},
+): Promise<{ status: number; data: T; usedUrl: string; recovered?: boolean }> {
   const allowTunnel = peer.scope === "tunnel";
   const all = peerAllUrls(peer);
   if (!all.length) throw new ValidationError(`No sync URL recorded for "${peer.name}".`);
@@ -1187,26 +1315,54 @@ async function meshFetchPeer<T>(
   // so we never stall for 120s on a dead Tailnet URL while LAN is right next to us.
   if (ordered.length > 1 && fullTimeout > 15_000) {
     const chosen = await pickReachableUrl(ordered, { allowTunnel, probeTimeoutMs: 1800 });
-    const res = await meshFetchJson<T>(chosen, method, path, { ...opts, allowTunnel });
-    if (chosen !== peer.url) {
-      saveTrustedDevice({ ...peer, url: chosen, urls: all });
+    try {
+      const res = await meshFetchJson<T>(chosen, method, path, { ...opts, allowTunnel });
+      if (chosen !== peer.url) {
+        saveTrustedDevice({ ...peer, url: chosen, urls: all });
+      }
+      return { ...res, usedUrl: chosen };
+    } catch (err) {
+      if (opts.signer && opts.allowRediscover !== false) {
+        const found = await rediscoverPeerEndpoint(peer, opts.signer, ordered);
+        if (found) {
+          const res = await meshFetchJson<T>(found.url, method, path, { ...opts, allowTunnel });
+          return { ...res, usedUrl: found.url, recovered: true };
+        }
+      }
+      throw err;
     }
-    return { ...res, usedUrl: chosen };
   }
 
   let lastErr: unknown;
+  let lastForbidden: { status: number; data: T; usedUrl: string } | null = null;
   for (let i = 0; i < ordered.length; i++) {
     const candidate = ordered[i];
     const isLast = i === ordered.length - 1;
-    const attemptTimeout = !isLast ? Math.min(fullTimeout, 2500) : fullTimeout;
+    const attemptTimeout = !isLast ? Math.min(fullTimeout, 3500) : fullTimeout;
     try {
       const res = await meshFetchJson<T>(candidate, method, path, { ...opts, timeoutMs: attemptTimeout, allowTunnel });
-      if (candidate !== peer.url) {
+      // If a fallback endpoint returned 403 (e.g. a legacy v0.15.0 peer refusing LAN while Tailnet works),
+      // keep trying remaining endpoints before surfacing the 403.
+      if (res.status === 403 && !isLast) {
+        lastForbidden = { ...res, usedUrl: candidate };
+        continue;
+      }
+      if (res.status === 200 && candidate !== peer.url) {
         saveTrustedDevice({ ...peer, url: candidate, urls: all });
       }
       return { ...res, usedUrl: candidate };
     } catch (err) {
       lastErr = err;
+    }
+  }
+  if (lastForbidden) return lastForbidden;
+
+  // All saved URLs failed — try cryptographic port rediscovery on the peer's pinned hosts!
+  if (opts.signer && opts.allowRediscover !== false) {
+    const found = await rediscoverPeerEndpoint(peer, opts.signer, ordered);
+    if (found) {
+      const res = await meshFetchJson<T>(found.url, method, path, { ...opts, timeoutMs: fullTimeout, allowTunnel });
+      return { ...res, usedUrl: found.url, recovered: true };
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
@@ -1253,11 +1409,16 @@ function listenOnce(server: Server, port: number, host: string): Promise<void> {
   });
 }
 
-function validatedPeerAnnounceUrl(rawUrl: unknown, peer: TrustedDevice, callerIpScope: NetworkScope): string | null {
+function validatedPeerAnnounceUrl(
+  rawUrl: unknown,
+  peer: TrustedDevice,
+  callerIpScope: NetworkScope,
+  strictTailnetOnly = false,
+): string | null {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
   try {
     const parsed = assertPeerUrl(rawUrl, { allowTunnel: peer.scope === "tunnel" });
-    if (peer.scope === "tailnet" && parsed.scope !== "tailnet" && callerIpScope !== "loopback") {
+    if (strictTailnetOnly && peer.scope === "tailnet" && parsed.scope !== "tailnet" && callerIpScope !== "loopback") {
       return null;
     }
     return parsed.url;
@@ -1271,13 +1432,14 @@ function validatedPeerAnnounceUrls(
   rawUrls: unknown,
   peer: TrustedDevice,
   callerIpScope: NetworkScope,
+  strictTailnetOnly = false,
 ): { url: string; urls: string[] } | null {
   const list: string[] = [];
-  const primary = validatedPeerAnnounceUrl(rawUrl, peer, callerIpScope);
+  const primary = validatedPeerAnnounceUrl(rawUrl, peer, callerIpScope, strictTailnetOnly);
   if (primary) list.push(primary);
   if (Array.isArray(rawUrls)) {
     for (const item of rawUrls) {
-      const ok = validatedPeerAnnounceUrl(item, peer, callerIpScope);
+      const ok = validatedPeerAnnounceUrl(item, peer, callerIpScope, strictTailnetOnly);
       if (ok && !list.includes(ok)) list.push(ok);
     }
   }
@@ -2056,7 +2218,7 @@ export class DeviceMeshServer {
       return;
     }
     if (auth.device !== "self") {
-      if (auth.device.scope === "tailnet" && ipScope === "lan") {
+      if (this.tailnetOnly && auth.device.scope === "tailnet" && ipScope === "lan") {
         sendJson(res, 403, { error: `device "${auth.device.name}" is scoped to Tailnet only` });
         return;
       }
@@ -2081,7 +2243,19 @@ export class DeviceMeshServer {
             requireRemoteUnlock: st.requireRemoteUnlock,
           }).ok
         : false;
-      sendJson(res, 200, { ok: true, name: this.name, spk: selfSpk, xpk: selfXpk, scope: this.scope, unlocked: valid });
+      const fp = globalVaultFingerprint();
+      sendJson(res, 200, {
+        ok: true,
+        name: this.name,
+        spk: selfSpk,
+        xpk: selfXpk,
+        scope: this.scope,
+        unlocked: valid,
+        urls: this._urls,
+        vaultId: fp.vaultId,
+        vaultHash: fp.hash,
+        keyCount: fp.keyCount,
+      });
       return;
     }
 
@@ -2108,10 +2282,13 @@ export class DeviceMeshServer {
         return;
       }
       if (auth.device !== "self") {
-        const learned = validatedPeerAnnounceUrls(payload.url, payload.urls, auth.device, ipScope);
+        const learned = validatedPeerAnnounceUrls(payload.url, payload.urls, auth.device, ipScope, this.tailnetOnly);
         if (learned) {
+          const nextScope: PeerScope =
+            !this.tailnetOnly && auth.device.scope === "tailnet" && learned.urls.length > 1 ? "auto" : auth.device.scope;
           saveTrustedDevice({
             ...auth.device,
+            scope: nextScope,
             url: learned.url,
             urls: learned.urls,
             lastSeen: new Date().toISOString(),
@@ -2155,9 +2332,12 @@ export class DeviceMeshServer {
       }
       const resMerge = mergeIncomingGlobalVault(id, incoming);
       if (auth.device !== "self") {
-        const learned = validatedPeerAnnounceUrls(payload.peerUrl, payload.peerUrls, auth.device, ipScope);
+        const learned = validatedPeerAnnounceUrls(payload.peerUrl, payload.peerUrls, auth.device, ipScope, this.tailnetOnly);
+        const nextScope: PeerScope =
+          !this.tailnetOnly && auth.device.scope === "tailnet" && learned && learned.urls.length > 1 ? "auto" : auth.device.scope;
         saveTrustedDevice({
           ...auth.device,
+          scope: nextScope,
           ...(learned ? { url: learned.url, urls: learned.urls } : {}),
           lastSeen: new Date().toISOString(),
           lastSync: new Date().toISOString(),
@@ -2207,7 +2387,7 @@ export class DeviceMeshServer {
         sendJson(res, 403, { error: "unlock grant issuer must match the authenticated peer" });
         return;
       }
-      if (auth.device !== "self" && auth.device.scope === "tailnet" && grant.scope !== "tailnet") {
+      if (this.tailnetOnly && auth.device !== "self" && auth.device.scope === "tailnet" && grant.scope !== "tailnet") {
         sendJson(res, 403, { error: "tailnet peer cannot push a LAN-scoped unlock grant" });
         return;
       }
@@ -2573,11 +2753,18 @@ async function runSyncWithDevices(opts: { device?: string; timeoutMs?: number })
   const myLiveUrl = ctrl?.meshUrl ?? stLocal.serverUrl ?? "";
   const myLiveUrls = ctrl?.meshUrls?.length ? ctrl.meshUrls : stLocal.serverUrls ?? (myLiveUrl ? [myLiveUrl] : []);
 
-  const summary: MeshSyncSummary = { synced: [], skipped: [], addedKeys: 0, updatedKeys: 0, conflicts: 0, errors: [] };
+  const summary: MeshSyncSummary = { synced: [], skipped: [], addedKeys: 0, updatedKeys: 0, conflicts: 0, errors: [], details: [] };
 
   for (const peer of targets) {
     if (!peerAllUrls(peer).length) {
       summary.skipped.push(peer.name);
+      summary.details.push({
+        device: peer.name,
+        status: "needs-url",
+        addedKeys: 0,
+        updatedKeys: 0,
+        nextStep: `Run \`hush devices sync\` on ${peer.name} once so it shares its live address with this machine.`,
+      });
       continue;
     }
     try {
@@ -2598,7 +2785,17 @@ async function runSyncWithDevices(opts: { device?: string; timeoutMs?: number })
         }).then((r) => ({ ...r, usedUrl: got.usedUrl }));
       }
       if (got.status !== 200 || (!got.data.box && !got.data.vaultJson)) {
-        summary.errors.push({ device: peer.name, error: got.data.error ?? `HTTP ${got.status}` });
+        const errText = got.data.error ?? `HTTP ${got.status}`;
+        summary.errors.push({ device: peer.name, error: errText });
+        summary.details.push({
+          device: peer.name,
+          status: "error",
+          via: endpointCategory(got.usedUrl),
+          addedKeys: 0,
+          updatedKeys: 0,
+          error: errText,
+          nextStep: `Check \`hush devices\` on ${peer.name} — if this device was removed there, re-pair with \`hush devices pair\`.`,
+        });
         continue;
       }
       const rawJson = got.data.box ? openMeshEnvelope(got.data.box, myX, `vault-get:${mySpk}`) : got.data.vaultJson!;
@@ -2616,22 +2813,56 @@ async function runSyncWithDevices(opts: { device?: string; timeoutMs?: number })
         ...(myLiveUrl ? { peerUrl: myLiveUrl } : {}),
         ...(myLiveUrls.length ? { peerUrls: myLiveUrls } : {}),
       };
-      const pushed = await meshFetchJson<{ error?: string }>(got.usedUrl, "POST", "/mesh/vault", {
+      const pushed = await meshFetchJson<{ error?: string; addedKeys?: number; updatedKeys?: number }>(got.usedUrl, "POST", "/mesh/vault", {
         signer,
         body: pushBody,
         timeoutMs,
         allowTunnel: peer.scope === "tunnel",
       });
       if (pushed.status !== 200) {
-        summary.errors.push({ device: peer.name, error: pushed.data.error ?? `push HTTP ${pushed.status}` });
+        const errText = pushed.data.error ?? `push HTTP ${pushed.status}`;
+        summary.errors.push({ device: peer.name, error: errText });
+        summary.details.push({
+          device: peer.name,
+          status: "error",
+          via: endpointCategory(got.usedUrl),
+          addedKeys: localMerge.addedKeys,
+          updatedKeys: localMerge.updatedKeys,
+          error: errText,
+        });
         continue;
       }
 
       const now = new Date().toISOString();
-      saveTrustedDevice({ ...peer, url: got.usedUrl, urls: peerAllUrls(peer), lastSeen: now, lastSync: now });
+      const freshPeer = loadTrustedDevices().find((d) => d.id === peer.id) ?? peer;
+      const allUrls = [...new Set([got.usedUrl, ...peerAllUrls(freshPeer)])];
+      saveTrustedDevice({ ...freshPeer, url: got.usedUrl, urls: allUrls, lastSeen: now, lastSync: now });
       summary.synced.push(peer.name);
+
+      const remoteAdded = typeof pushed.data.addedKeys === "number" ? pushed.data.addedKeys : 0;
+      const remoteUpdated = typeof pushed.data.updatedKeys === "number" ? pushed.data.updatedKeys : 0;
+      const changed = localMerge.addedKeys + localMerge.updatedKeys + remoteAdded + remoteUpdated > 0;
+      summary.details.push({
+        device: peer.name,
+        status: changed ? "synced" : "up-to-date",
+        via: endpointCategory(got.usedUrl),
+        addedKeys: localMerge.addedKeys,
+        updatedKeys: localMerge.updatedKeys,
+        remoteAddedKeys: remoteAdded,
+        remoteUpdatedKeys: remoteUpdated,
+        totalKeys: countVaultKeys(localMerge.merged.data),
+      });
     } catch (e) {
-      summary.errors.push({ device: peer.name, error: (e as Error).message });
+      const msg = (e as Error).message;
+      summary.errors.push({ device: peer.name, error: msg });
+      summary.details.push({
+        device: peer.name,
+        status: "error",
+        addedKeys: 0,
+        updatedKeys: 0,
+        error: msg,
+        nextStep: `Make sure ${peer.name} is awake on the same Wi-Fi or Tailnet, or run \`hush devices serve --install\` on ${peer.name}.`,
+      });
     }
   }
   return summary;
@@ -2656,7 +2887,7 @@ export function syncWithDevices(opts: { device?: string; timeoutMs?: number } = 
 export function triggerBackgroundMeshSync(): Promise<void> {
   const peers = loadTrustedDevices().filter((d) => peerAllUrls(d).length > 0);
   if (!peers.length) return Promise.resolve();
-  return syncWithDevices({ timeoutMs: 2000 }).then(() => {}, () => {});
+  return syncWithDevices({ timeoutMs: 4000 }).then(() => {}, () => {});
 }
 
 /**
@@ -2743,7 +2974,7 @@ export async function unlockMeshDevices(opts: {
         const res = await meshFetchPeer<{ ok?: boolean }>(peer, "POST", "/mesh/unlock", {
           signer,
           body: { grant },
-          timeoutMs: 2500,
+          timeoutMs: 4000,
         });
         if (res.status === 200 && res.data.ok) notified.push(peer.name);
         else unreachable.push(peer.name);
@@ -2833,7 +3064,7 @@ export async function activeMeshUnlock(opts: { pollPeers?: boolean } = {}): Prom
             peer,
             "GET",
             "/mesh/unlock",
-            { signer, timeoutMs: 1500 },
+            { signer, timeoutMs: 3500 },
           );
           if (r.status !== 200) return null;
           return { peer, grant: r.data.grant ?? null, revoked: Array.isArray(r.data.revoked) ? r.data.revoked : [] };
@@ -3118,8 +3349,124 @@ export async function waitLocalControlPhone(token: string, signal?: AbortSignal)
   return res.status === 200 && res.data.ok && res.data.device ? res.data.device : null;
 }
 
+/** Probe a single trusted peer for live reachability, active transport, and cryptographic vault sync parity. */
+async function probePeerLiveStatus(
+  peer: TrustedDevice,
+  signer: Signer | null,
+  localFp: { vaultId: string | null; hash: string; keyCount: number },
+  timeoutMs = 1800,
+): Promise<{ peer: TrustedDevice; live: PeerLiveStatus }> {
+  if (!peerAllUrls(peer).length) {
+    return {
+      peer,
+      live: {
+        state: "needs-url",
+        reason: "No network address recorded for this device yet",
+        nextStep: `Run \`hush devices sync\` on ${peer.name} once so it shares its live address with this machine.`,
+      },
+    };
+  }
+  if (!signer) {
+    return {
+      peer,
+      live: {
+        state: "offline",
+        reason: "Local hush identity not loaded",
+        nextStep: "Run `hush id` to check your local identity.",
+      },
+    };
+  }
+  const started = Date.now();
+  try {
+    const res = await meshFetchPeer<{
+      ok?: boolean;
+      spk?: string;
+      unlocked?: boolean;
+      urls?: string[];
+      vaultId?: string | null;
+      vaultHash?: string;
+      keyCount?: number;
+    }>(peer, "GET", "/mesh/ping", { signer, timeoutMs });
+    const latencyMs = Math.max(1, Date.now() - started);
+    if (res.status !== 200 || !res.data.ok) {
+      const errText = (res.data as { error?: string }).error ?? `HTTP ${res.status}`;
+      return {
+        peer,
+        live: {
+          state: "offline",
+          via: endpointCategory(res.usedUrl),
+          latencyMs,
+          reason: errText,
+          nextStep: `Check \`hush devices\` on ${peer.name} — if this computer was removed there, re-pair with \`hush devices pair\`.`,
+        },
+      };
+    }
+
+    let updatedPeer = loadTrustedDevices().find((d) => d.id === peer.id) ?? peer;
+    const learned = validatedPeerAnnounceUrls(res.usedUrl, res.data.urls, updatedPeer, updatedPeer.scope === "tailnet" ? "tailnet" : "lan");
+    if (learned) {
+      const mergedUrls = [...new Set([res.usedUrl, ...learned.urls])];
+      updatedPeer = saveTrustedDevice({ ...updatedPeer, url: res.usedUrl, urls: mergedUrls, lastSeen: new Date().toISOString() });
+    }
+
+    const via = endpointCategory(res.usedUrl);
+    const remoteKeyCount = typeof res.data.keyCount === "number" ? res.data.keyCount : undefined;
+    const remoteHash = typeof res.data.vaultHash === "string" ? res.data.vaultHash : undefined;
+    const remoteVaultId = res.data.vaultId ?? null;
+    const unlocked = Boolean(res.data.unlocked);
+
+    // If peer is an older version without `vaultHash`, treat reachable + lastSync as synced.
+    const inSync =
+      remoteHash !== undefined
+        ? remoteHash === localFp.hash && (remoteVaultId === localFp.vaultId || (localFp.keyCount === 0 && remoteKeyCount === 0))
+        : Boolean(updatedPeer.lastSync);
+
+    if (inSync) {
+      return {
+        peer: updatedPeer,
+        live: {
+          state: "synced",
+          via,
+          latencyMs,
+          ...(remoteKeyCount !== undefined ? { remoteKeyCount } : {}),
+          unlocked,
+        },
+      };
+    }
+
+    const diffHint =
+      remoteKeyCount !== undefined
+        ? `you have ${localFp.keyCount} key${localFp.keyCount === 1 ? "" : "s"}, ${peer.name} has ${remoteKeyCount}`
+        : `vault contents differ from ${peer.name}`;
+    return {
+      peer: updatedPeer,
+      live: {
+        state: "out-of-sync",
+        via,
+        latencyMs,
+        ...(remoteKeyCount !== undefined ? { remoteKeyCount } : {}),
+        unlocked,
+        reason: diffHint,
+        nextStep: `Run \`hush devices sync\` (or click Sync keys) to merge changes with ${peer.name}.`,
+      },
+    };
+  } catch (err) {
+    return {
+      peer,
+      live: {
+        state: "offline",
+        reason: (err as Error).message,
+        nextStep: `Make sure ${peer.name} is awake on Wi-Fi or Tailscale, or run \`hush devices serve --install\` on ${peer.name}.`,
+      },
+    };
+  }
+}
+
 /** Unified snapshot for both `hush devices` and `GET /api/devices` in `hush ui`. */
-export async function devicesOverview(activeServer?: DeviceMeshServer | null): Promise<{
+export async function devicesOverview(
+  activeServer?: DeviceMeshServer | null,
+  opts: { checkPeers?: boolean } = {},
+): Promise<{
   self: {
     name: string;
     tailnetDns: string | null;
@@ -3137,8 +3484,9 @@ export async function devicesOverview(activeServer?: DeviceMeshServer | null): P
     serving: boolean;
     requireRemoteUnlock: boolean;
     notifyUrl: string | null;
+    vault: { keyCount: number; setCount: number; hash: string };
   };
-  computers: TrustedDevice[];
+  computers: (TrustedDevice & { live?: PeerLiveStatus })[];
   passkeys: Pick<WebAuthnDevice, "id" | "name" | "rpId" | "origin" | "pairedAt">[];
   unlock: {
     active: true;
@@ -3149,11 +3497,12 @@ export async function devicesOverview(activeServer?: DeviceMeshServer | null): P
     remainingMs: number;
   } | null;
   pairing: MeshPairingSession | null;
+  guidance: string[];
 }> {
   const net = detectNetworkInfo();
   const bio = biometryStatus();
   const st = loadMeshState();
-  const computers = loadTrustedDevices();
+  const rawComputers = loadTrustedDevices();
   const passkeys = loadWebAuthnDevices().map(({ id, name, rpId, origin, pairedAt }) => ({
     id,
     name,
@@ -3161,8 +3510,49 @@ export async function devicesOverview(activeServer?: DeviceMeshServer | null): P
     origin,
     pairedAt,
   }));
+  const localFp = globalVaultFingerprint();
   const liveCtrl = activeServer ? null : await probeLocalMeshControl(500).catch(() => null);
+  const serving = Boolean(activeServer?.url || liveCtrl?.meshUrl);
+
+  let signer: Signer | null = null;
+  try {
+    signer = meshSigner();
+  } catch {
+    signer = null;
+  }
+
+  const computers: (TrustedDevice & { live?: PeerLiveStatus })[] =
+    opts.checkPeers !== false && rawComputers.length > 0
+      ? await Promise.all(
+          rawComputers.map(async (c) => {
+            const probed = await probePeerLiveStatus(c, signer, localFp, 4500);
+            return { ...probed.peer, live: probed.live };
+          }),
+        )
+      : rawComputers;
+
   const unlocked = await activeMeshUnlock({ pollPeers: computers.some((c) => peerAllUrls(c).length > 0) });
+
+  const guidance: string[] = [];
+  if (!serving && (computers.length > 0 || passkeys.length > 0)) {
+    guidance.push("Background sync service is not running here — run `hush devices serve --install` so other devices can reach this machine.");
+  }
+  const outOfSync = computers.filter((c) => c.live?.state === "out-of-sync");
+  if (outOfSync.length) {
+    guidance.push(`Keys differ from ${outOfSync.map((c) => c.name).join(", ")} — run \`hush devices sync\` to merge.`);
+  }
+  const needsUrl = computers.filter((c) => c.live?.state === "needs-url");
+  if (needsUrl.length) {
+    guidance.push(`Run \`hush devices sync\` once on ${needsUrl.map((c) => c.name).join(", ")} so both machines share live endpoints.`);
+  }
+  const offline = computers.filter((c) => c.live?.state === "offline");
+  if (offline.length) {
+    guidance.push(`${offline.map((c) => c.name).join(", ")} offline — wake it on Wi-Fi or Tailscale (or run \`hush devices serve --install\` there).`);
+  }
+  if (!computers.length && !passkeys.length) {
+    guidance.push("Pair another computer with `hush devices pair` (or a phone with `hush devices pair --phone`).");
+  }
+
   return {
     self: {
       name: net.name,
@@ -3178,9 +3568,10 @@ export async function devicesOverview(activeServer?: DeviceMeshServer | null): P
       meshUrls: activeServer?.urls ?? liveCtrl?.meshUrls ?? [],
       lanUrl: activeServer?.lanUrl ?? liveCtrl?.lanUrl ?? null,
       tunnelUrl: st.tunnelUrl ?? null,
-      serving: Boolean(activeServer?.url || liveCtrl?.meshUrl),
+      serving,
       requireRemoteUnlock: Boolean(st.requireRemoteUnlock),
       notifyUrl: loadNotifyUrl() ?? null,
+      vault: { keyCount: localFp.keyCount, setCount: localFp.setCount, hash: localFp.hash },
     },
     computers,
     passkeys,
@@ -3195,5 +3586,6 @@ export async function devicesOverview(activeServer?: DeviceMeshServer | null): P
         }
       : null,
     pairing: activeServer?.currentPairing() ?? liveCtrl?.pairing ?? null,
+    guidance,
   };
 }

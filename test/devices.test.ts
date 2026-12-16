@@ -1123,4 +1123,133 @@ describe("trusted devices — CLI and background daemon templates", () => {
       rmSync(rootTmp, { recursive: true, force: true });
     }
   });
+
+  test("decodePairingCode accepts pasted full `hush devices join hushdev1:...` commands", () => {
+    const id = generateIdentity();
+    const signer = meshSigner(id);
+    const spk = encodeSpk(signer.spk);
+    const code = encodePairingCode({
+      u: "http://192.168.1.10:8790",
+      s: "b".repeat(43),
+      k: spk,
+      n: "MacBook",
+      sc: "auto",
+    });
+    assert.equal(decodePairingCode(`  hush devices join ${code}  `).k, spk);
+    assert.equal(decodePairingCode(`"${code}"`).k, spk);
+  });
+
+  test("live peer sync parity detects synced vs out-of-sync and auto-rediscovers moved ports on pinned hosts", async () => {
+    const rootTmp = mkdtempSync(join(tmpdir(), "hush-dev-parity-"));
+    const homeA = join(rootTmp, "home-a");
+    const homeB = join(rootTmp, "home-b");
+    mkdirSync(homeA, { recursive: true });
+    mkdirSync(homeB, { recursive: true });
+    const idA = generateIdentity();
+    const idB = generateIdentity();
+    const envB = { home: homeB, identity: encodeSecret(idB) };
+    const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+    const hostScript = `
+      import { createInterface } from "node:readline";
+      import { mkdirSync } from "node:fs";
+      import { dirname } from "node:path";
+      import { DeviceMeshServer } from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "devices.ts")).href)};
+      import { globalVaultPath } from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "library.ts")).href)};
+      import { requireIdentity } from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "identity.ts")).href)};
+      import { Vault } from ${JSON.stringify(pathToFileURL(join(repoRoot, "src", "vault.ts")).href)};
+
+      const id = requireIdentity();
+      const gPath = globalVaultPath();
+      mkdirSync(dirname(gPath), { recursive: true });
+      const v = Vault.create(gPath, "global", { name: "mac-a", pub: id.pub, priv: id.priv });
+      v.set(id, "stripe", "STRIPE_KEY", "sk_test_parity");
+      v.save();
+
+      // Let DeviceMeshServer pick a free port automatically in 8790..8805!
+      const server = new DeviceMeshServer({
+        host: "127.0.0.1",
+        noTls: true,
+        name: "mac-a",
+        onApproveJoin: async () => true,
+      });
+      await server.listen();
+      const session = server.startPairing({ ttlMs: 120_000 });
+      process.stdout.write(JSON.stringify({ ready: true, code: session.computerCode, url: server.url, port: server.port }) + "\\n");
+
+      const rl = createInterface({ input: process.stdin });
+      for await (const line of rl) {
+        if (line.trim() === "close") {
+          await server.close();
+          break;
+        }
+      }
+    `;
+
+    const child = spawn(process.execPath, ["--input-type=module", "-e", hostScript], {
+      env: {
+        ...process.env,
+        HUSH_HOME: homeA,
+        HUSH_IDENTITY: encodeSecret(idA),
+        HUSH_NO_KEYCHAIN: "1",
+        HUSH_BIOMETRY: "off",
+        HUSH_NO_DIALOG: "1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const readyLine = await new Promise<string>((resolve) => {
+      let buf = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (c: string) => {
+        buf += c;
+        const i = buf.indexOf("\n");
+        if (i !== -1) resolve(buf.slice(0, i));
+      });
+    });
+    const ready = JSON.parse(readyLine) as { ready: boolean; code: string; url: string; port: number };
+    try {
+      await withMachineEnv(envB, async () => {
+        const joined = await joinDeviceMesh(ready.code, { name: "mac-b" });
+        assert.equal(joined.hostName, "mac-a");
+
+        // 1. Immediately after join: devicesOverview reports live state = "synced"!
+        const v1 = await devicesOverview();
+        assert.equal(v1.computers[0].live?.state, "synced");
+        assert.equal(v1.computers[0].live?.remoteKeyCount, 1);
+        assert.equal(v1.self.vault.keyCount, 1);
+
+        // 2. Second sync with no changes reports status = "up-to-date"!
+        const sy1 = await syncWithDevices();
+        assert.equal(sy1.details[0]?.status, "up-to-date");
+
+        // 3. Edit local global vault on Machine B -> devicesOverview immediately reports "out-of-sync" + guidance!
+        const gv = openGlobal()!;
+        gv.set(idB, "openai", "OPENAI_API_KEY", "sk-new-on-b");
+        gv.save();
+        const v2 = await devicesOverview();
+        assert.equal(v2.computers[0].live?.state, "out-of-sync");
+        assert.ok(v2.guidance.some((g) => /sync/i.test(g)));
+
+        // 4. Corrupt peer port to a wrong stale port (simulating peer moving ports on reboot) ->
+        //    syncWithDevices must auto-rediscover the real port in 8790..8805, verify spk, and sync cleanly!
+        const wrongPort = ready.port === 8799 ? 8798 : 8799;
+        saveTrustedDevice({ ...joined.device, url: `http://127.0.0.1:${wrongPort}`, urls: [`http://127.0.0.1:${wrongPort}`] });
+        const sy2 = await syncWithDevices({ timeoutMs: 2500 });
+        assert.deepEqual(sy2.synced, ["mac-a"]);
+        assert.equal(sy2.errors.length, 0);
+        assert.equal(sy2.details[0]?.status, "synced");
+        assert.equal(sy2.details[0]?.totalKeys, 2);
+
+        // 5. After rediscovery + sync: devicesOverview is back to "synced" with 2 keys!
+        const v3 = await devicesOverview();
+        assert.equal(v3.computers[0].live?.state, "synced");
+        assert.equal(v3.computers[0].live?.remoteKeyCount, 2);
+        assert.equal(v3.computers[0].url, ready.url);
+      });
+      child.stdin.write("close\n");
+    } finally {
+      child.kill();
+      rmSync(rootTmp, { recursive: true, force: true });
+    }
+  });
 });

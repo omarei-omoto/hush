@@ -112,14 +112,18 @@ async function syncDevicesNow(target,btn){
     DEV=r;
     if(r.state)await refresh(r.state);
     else render();
-    const sy=r.sync||{synced:[],errors:[],addedKeys:0,updatedKeys:0};
+    const sy=r.sync||{synced:[],errors:[],details:[],addedKeys:0,updatedKeys:0};
     if(sy.synced.length){
+      const d0=(sy.details&&sy.details[0])||null;
+      const via=d0&&d0.via?" via "+(d0.via==="tailnet"?"Tailnet":d0.via==="lan"?"LAN":d0.via==="tunnel"?"Tunnel":"Overlay"):"";
       const diff=(sy.addedKeys||sy.updatedKeys)?" ("+sy.addedKeys+" added, "+sy.updatedKeys+" updated)":" (already up to date)";
-      toast("synced "+sy.synced.join(", ")+diff);
+      toast("synced "+sy.synced.join(", ")+via+diff);
     }else if(sy.errors&&sy.errors.length){
       toast("could not reach "+sy.errors[0].device+": "+sy.errors[0].error,{error:true});
+    }else if(sy.details&&sy.details.length&&sy.details[0].nextStep){
+      toast(sy.details[0].nextStep);
     }else{
-      toast("no reachable peers — open hush ui or run hush devices serve on your other computer");
+      toast("no reachable peers — make sure your other computer is awake and running hush");
     }
   }finally{if(btn&&btn.isConnected)btn.disabled=false}
 }
@@ -240,6 +244,15 @@ function renderDevices(page){
     stopDevPoll();
   }
 
+  // Actionable guidance banner whenever anything needs attention (so nobody wonders what to do next)
+  const tips=DEV.guidance||[];
+  if(tips.length&&((DEV.computers&&DEV.computers.length)||(DEV.passkeys&&DEV.passkeys.length))){
+    page.append(h("div",{class:"banner warn",style:"margin-top:12px;align-items:flex-start"},icon("alert"),
+      h("div",null,
+        h("b",{text:"What to do next"}),
+        ...tips.map(function(t){return h("div",{style:"margin-top:4px",text:t})}))));
+  }
+
   // Trusted computers list
   const comps=DEV.computers||[];
   const compList=h("div",{class:"card list"});
@@ -249,14 +262,43 @@ function renderDevices(page){
       h("p",{text:"Click Add device on one computer, then Join with code on the other. Your encrypted global library syncs automatically — private keys never leave their device."})));
   }else{
     comps.forEach(function(d){
-      const metaParts=[d.scope==="tailnet"?"Tailnet":"LAN"];
-      if(d.lastSync)metaParts.push("synced "+ago(d.lastSync));
+      const live=d.live||null;
+      const state=live?live.state:null;
+      const viaText=live&&live.via?(live.via==="tailnet"?"Tailnet":live.via==="lan"?"LAN":live.via==="tunnel"?"Tunnel":"Overlay"):(d.scope==="tailnet"?"Tailnet":d.scope==="tunnel"?"Tunnel":"LAN");
+      const statusBadge=state==="synced"
+        ?h("span",{class:"badge ok",text:"In sync"})
+        :state==="out-of-sync"
+          ?h("span",{class:"badge warn",text:"Out of sync"})
+          :state==="needs-url"
+            ?h("span",{class:"badge warn",text:"Needs setup"})
+            :state==="offline"
+              ?h("span",{class:"badge",text:"Offline"})
+              :null;
+      const detailParts=[];
+      if(state==="synced"){
+        if(live.remoteKeyCount!==undefined)detailParts.push(plural(live.remoteKeyCount,"key"));
+        detailParts.push("via "+viaText);
+        if(live.latencyMs)detailParts.push(live.latencyMs+"ms");
+        if(d.lastSync)detailParts.push("synced "+ago(d.lastSync));
+      }else if(state==="out-of-sync"){
+        if(live.reason)detailParts.push(live.reason);
+        detailParts.push("via "+viaText);
+      }else if(live&&live.reason){
+        detailParts.push(live.reason);
+      }else{
+        detailParts.push(d.url||"(no address yet)");
+        if(d.lastSync)detailParts.push("synced "+ago(d.lastSync));
+      }
+      const nextHint=live&&live.nextStep&&state!=="synced"
+        ?h("div",{class:"d",style:"margin-top:4px;color:var(--fg-muted)",text:"→ "+live.nextStep})
+        :null;
       compList.append(h("div",{class:"li"},
         icon("devices"),
         h("div",{class:"body"},
-          h("div",{class:"t"},h("span",{text:d.name})," ",h("span",{class:"badge"+(d.scope==="tailnet"?" ok":""),text:d.scope==="tailnet"?"Tailnet":"LAN"})),
-          h("div",{class:"d mono",text:(d.url||"(client only)")+(d.lastSync?" · synced "+ago(d.lastSync):"")})),
-        d.url?h("button",{type:"button",class:"btn sm",onclick:function(ev){syncDevicesNow(d.name,ev.currentTarget)}},icon("sync"),"Sync"):null,
+          h("div",{class:"t"},h("span",{text:d.name})," ",statusBadge," ",h("span",{class:"badge",text:viaText})),
+          h("div",{class:"d mono",text:detailParts.join(" · ")}),
+          nextHint),
+        d.url?h("button",{type:"button",class:"btn sm"+(state==="out-of-sync"?" primary":""),onclick:function(ev){syncDevicesNow(d.name,ev.currentTarget)}},icon("sync"),state==="out-of-sync"?"Sync now":"Sync"):null,
         h("button",{type:"button",class:"btn sm ghost",onclick:function(){removeDeviceConfirm(d,"computer")}},"Remove")));
     });
   }

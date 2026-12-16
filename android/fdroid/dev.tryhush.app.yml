@@ -23,14 +23,14 @@ RepoType: git
 Repo: https://github.com/omarei-omoto/hush.git
 
 Builds:
-  - versionName: 0.15.4
-    versionCode: 1504
-    commit: v0.15.4
+  - versionName: 0.15.5
+    versionCode: 1505
+    commit: v0.15.5
     subdir: android/app
     gradle:
       - yes
 
 AutoUpdateMode: Version v%v
 UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
-CurrentVersion: 0.15.4
-CurrentVersionCode: 1504
+CurrentVersion: 0.15.5
+CurrentVersionCode: 1505

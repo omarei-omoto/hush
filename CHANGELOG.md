@@ -2,6 +2,14 @@
 
 All notable changes to hush. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [semver](https://semver.org). Pre-1.0, minor versions may break things — each entry says so when it does.
 
+## 0.15.5 — 2026-12-16
+
+Nothing breaks for existing vaults or paired devices; ships the first Sigstore-attested `hush-android.apk` binary on GitHub Releases alongside the CLI binaries.
+
+### Fixed
+
+- **Android release CI reliability:** added Google's official Maven Central GCS mirror ahead of `mavenCentral()` in `android/settings.gradle.kts` so GitHub Actions runners reliably resolve Gradle plugins and dependencies without hitting `repo.maven.apache.org` rate-limits.
+
 ## 0.15.4 — 2026-12-16
 
 Nothing breaks for existing vaults or paired devices; upgrade on your Macs to pair the native Hush Android app for instant fingerprint approval popups.

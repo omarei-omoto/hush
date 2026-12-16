@@ -22,8 +22,8 @@ android {
         applicationId = "dev.tryhush.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1504
-        versionName = "0.15.4"
+        versionCode = 1505
+        versionName = "0.15.5"
 
         vectorDrawables {
             useSupportLibrary = true

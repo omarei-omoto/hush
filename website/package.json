@@ -10,16 +10,16 @@
     "preview": "astro preview"
   },
   "dependencies": {
-    "@astrojs/react": "7.1.9",
-    "@astrojs/starlight": "0.43.2",
-    "@fontsource-variable/manrope": "5.3.0",
+    "@astrojs/react": "7.1.11",
+    "@astrojs/starlight": "0.43.4",
+    "@fontsource-variable/manrope": "6.0.0",
     "@tailwindcss/vite": "4.3.5",
-    "astro": "7.4.13",
+    "astro": "7.5.4",
     "clsx": "2.1.1",
-    "motion": "14.14.0",
+    "motion": "15.0.3",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "tailwind-merge": "3.7.1",
+    "tailwind-merge": "3.7.3",
     "tailwindcss": "4.3.5"
   },
   "overrides": {
